@@ -696,6 +696,9 @@ fn enum_entry(lines: &[&str], n: usize, at: usize, end: usize) -> bool {
     let (header, entries) = if let Some((head, entries)) = before.split_once('{') {
         (head, entries)
     } else {
+        if !before.trim().is_empty() && !before.trim_end().ends_with(',') {
+            return false;
+        }
         let Some(parent) = ancestors(lines, n).next() else { return false };
         let head = lines[parent].trim_end();
         if head.contains('{') && !head.ends_with('{') {
@@ -733,6 +736,11 @@ fn scan(
     let text = crate::text::source(buf);
     let fam = family(rel);
     let masked = mask(&text, rel);
+    let mut hits =
+        finder.find_iter(masked.as_bytes()).filter(|&i| whole_word(masked.as_bytes(), i, symbol.len())).peekable();
+    if hits.peek().is_none() {
+        return;
+    }
     let lines: Vec<&str> = masked.lines().collect();
     let stem = path.file_stem().unwrap_or_default().to_string_lossy();
     let mut base = 0;
@@ -757,7 +765,6 @@ fn scan(
     let imports = crate::search::import_lines(&lines);
     let mut found = 0;
     let mut go_block = false;
-    let enums = fam == Family::Kotlin && masked.contains("enum class ");
     // Files that never mention the owner need no tracking.
     let tracked = owner.filter(|o| text.contains(o));
     // The blocks open around the current line, as indent and whether the line that opens them names the owner.
@@ -784,42 +791,41 @@ fn scan(
         if fam == Family::Go && !line.is_empty() && !indented {
             go_block = ["const (", "var (", "type ("].iter().any(|k| line.starts_with(k));
         }
-        if line.len() > 2000 || imports[n] {
-            continue;
+        let offset = line.as_ptr() as usize - masked.as_ptr() as usize;
+        let mut best = None;
+        let mut used = 0;
+        // Drain even skipped lines so the next hit always belongs to this line or a later one.
+        while let Some(hit) = hits.next_if(|&i| i < offset + line.len()) {
+            if line.len() > 2000 || imports[n] || used == MAX_USES_PER_LINE {
+                continue;
+            }
+            used += 1;
+            let at = hit - offset;
+            let end = at + symbol.len();
+            let mut s = def_strength(line, at, end, fam);
+            if s >= VALUE && is_prototype(&masked[offset + end..]) {
+                s = PROTOTYPE;
+            }
+            if s == 0 && fam == Family::Script && at > 0 && line[..at].trim().is_empty() && line[end..].trim() == "(" {
+                let from = offset + end;
+                s = if opens_block(&masked[from..]) && !SCRIPT_CONTROL.contains(&symbol) { SCOPE } else { 0 };
+            }
+            if s == 0 && fam == Family::Kotlin && enum_entry(&lines, n, at, end) {
+                s = VALUE;
+            }
+            if s == 0
+                && go_block
+                && indented
+                && line[..at].trim().is_empty()
+                && !line[end..].starts_with(['.', '(', ':'])
+            {
+                s = VALUE;
+            }
+            if best.is_none_or(|(strength, _)| s >= strength) {
+                best = Some((s, at));
+            }
         }
-        let best = finder
-            .find_iter(line.as_bytes())
-            .filter(|&i| whole_word(line.as_bytes(), i, symbol.len()))
-            .take(MAX_USES_PER_LINE)
-            .map(|at| {
-                let end = at + symbol.len();
-                let mut s = def_strength(line, at, end, fam);
-                if s >= VALUE && is_prototype(&masked[line.as_ptr() as usize - masked.as_ptr() as usize + end..]) {
-                    s = PROTOTYPE;
-                }
-                if s == 0
-                    && fam == Family::Script
-                    && at > 0
-                    && line[..at].trim().is_empty()
-                    && line[end..].trim() == "("
-                {
-                    let from = line.as_ptr() as usize - masked.as_ptr() as usize + end;
-                    s = if opens_block(&masked[from..]) && !SCRIPT_CONTROL.contains(&symbol) { SCOPE } else { 0 };
-                }
-                if s == 0 && enums && enum_entry(&lines, n, at, end) {
-                    s = VALUE;
-                }
-                if s == 0
-                    && go_block
-                    && indented
-                    && line[..at].trim().is_empty()
-                    && !line[end..].starts_with(['.', '(', ':'])
-                {
-                    s = VALUE;
-                }
-                (s, at)
-            })
-            .max_by_key(|m| m.0);
+
         let Some((strength @ 1.., at)) = best else { continue };
         let owned = owner.is_none_or(|o| owners > 0 || find_words(&line[..at], o).next().is_some());
         // A module or file can be the owner too, as in `config.load`.
@@ -1145,6 +1151,15 @@ mod tests {
             assert_eq!(defs.len(), 1);
             assert_eq!(defs[0].line, src.split(|&b| b == b'\n').count() - 1);
         }
+    }
+
+    #[test]
+    fn matches_stay_on_their_lines_after_skipped_hits() {
+        let text = format!("use api::run;\r\n{}\r\n{}\r\n\r\nfn run() {{}}", "run ".repeat(600), "run(); ".repeat(30));
+        let mut defs = Vec::new();
+        scan(Path::new("x.rs"), "x.rs", text.as_bytes(), "run", &Finder::new("run"), None, &mut defs);
+        assert_eq!(defs.len(), 1);
+        assert_eq!(defs[0].line, 4);
     }
 
     #[test]
