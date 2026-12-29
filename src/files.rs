@@ -181,12 +181,9 @@ pub fn walk<T: Send>(
 
 /// Read a text file into `buf`. False for binaries, minified bundles, large and unreadable files.
 pub fn read_text(path: &Path, buf: &mut Vec<u8>) -> bool {
-    buf.clear();
     if buf.capacity() > KEEP_BUFFER {
         *buf = Vec::new();
     }
-    let name = path.file_name().unwrap_or_default().to_string_lossy();
-    let max = max_len(&name);
     // The file may have been swapped for a FIFO since the walk, and opening one would block forever.
     let open = || {
         use std::os::unix::fs::OpenOptionsExt;
@@ -194,15 +191,41 @@ pub fn read_text(path: &Path, buf: &mut Vec<u8>) -> bool {
     };
     let Ok(f) = open() else { return false };
     let Ok(meta) = f.metadata() else { return false };
-    if !meta.is_file() || meta.len() == 0 || meta.len() > max {
+    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_SOURCE {
         return false;
     }
-    buf.reserve(meta.len() as usize + 1);
-    if f.take(max + 1).read_to_end(buf).is_err() || buf.len() as u64 > max || memchr::memchr(0, buf).is_some() {
+    read_contents(f, path, meta.len() as usize, buf)
+}
+
+fn read_contents(mut f: impl Read, path: &Path, len: usize, buf: &mut Vec<u8>) -> bool {
+    let name = || path.file_name().unwrap_or_default().to_string_lossy();
+    if len > MAX_DATA as usize && len > max_len(&name()) as usize {
         return false;
+    }
+    // Ask for one extra byte to catch appends. Probe large files for NULs before allocating the rest.
+    let first = if len >= 128 << 10 { 8192 } else { len + 1 };
+    buf.resize(first, 0);
+    let n = match f.read(buf) {
+        Ok(n) => n,
+        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => 0,
+        Err(_) => return false,
+    };
+    buf.truncate(n);
+    if memchr::memchr(0, buf).is_some() {
+        return false;
+    }
+    if n != len {
+        let max = max_len(&name()) as usize;
+        buf.reserve(len + 1 - n);
+        if f.take((max + 1 - n) as u64).read_to_end(buf).is_err()
+            || buf.len() > max
+            || memchr::memchr(0, &buf[n..]).is_some()
+        {
+            return false;
+        }
     }
     // Long lines mean minified code, except in prose, where a table row or paragraph is one line.
-    buf.len() < 20_000 || is_prose(&name) || buf.len() / (memchr::memchr_iter(b'\n', buf).count() + 1) < 400
+    buf.len() < 20_000 || is_prose(&name()) || buf.len() / (memchr::memchr_iter(b'\n', buf).count() + 1) < 400
 }
 
 /// Resolve the directory to search, refusing ones that would crawl a whole disk.
@@ -245,5 +268,35 @@ mod tests {
         assert!(skip_ext(b"SAFETENSORS"));
         assert!(!skip_ext(b"safetensors2"));
         assert!(!skip_ext(b"rs"));
+    }
+
+    #[test]
+    fn short_reads_and_appends_keep_all_bytes_and_enforce_the_limit() {
+        let path = Path::new("x.xml");
+        let mut buf = vec![0; 20];
+        assert!(read_contents(b"ab".as_slice().chain(&b"cdef"[..]), path, 6, &mut buf));
+        assert_eq!(buf, b"abcdef");
+        assert!(read_contents(&b"abcdef"[..], path, 2, &mut buf));
+        assert_eq!(buf, b"abcdef");
+        assert!(read_contents(&b"abc"[..], path, 6, &mut buf));
+        assert_eq!(buf, b"abc");
+        assert!(!read_contents(std::io::repeat(b'\n'), path, 2, &mut buf));
+        assert_eq!(buf.len(), MAX_DATA as usize + 1);
+    }
+
+    #[test]
+    fn checks_both_sides_of_the_binary_probe() {
+        let path = Path::new("x.rs");
+        let mut buf = Vec::new();
+        let mut file = vec![b'\n'; 128 << 10];
+        file[0] = 0;
+        assert!(!read_contents(&file[..], path, file.len(), &mut buf));
+        assert!(buf.capacity() < file.len());
+        file[0] = b'\n';
+        file[8192] = 0;
+        assert!(!read_contents(&file[..], path, file.len(), &mut buf));
+        file[8192] = b'\n';
+        assert!(read_contents(&file[..], path, file.len(), &mut buf));
+        assert_eq!(buf, file);
     }
 }
