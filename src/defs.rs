@@ -240,7 +240,9 @@ pub fn def_strength(line: &str, start: usize, end: usize, fam: Family) -> u8 {
         let listed = kw == "type" && (after.is_empty() || after.starts_with([',', '}']) || after_ident == "as");
         let used_as_type = TYPE_KEYWORDS.contains(&kw)
             && (after.starts_with(['*', '&', ')', ',', '>'])
-                || !after_ident.is_empty() && !AFTER_TYPE.contains(&after_ident));
+                || !after_ident.is_empty()
+                    && !AFTER_TYPE.contains(&after_ident)
+                    && !(fam == Family::Kotlin && after_ident == "actual"));
         // `for record in log` in Python.
         if !used_as_type && !listed && &line[start..end] != "in" {
             return if after.starts_with(';') && !matches!(kw, "class" | "struct" | "mod" | "record" | "object")
@@ -259,7 +261,9 @@ pub fn def_strength(line: &str, start: usize, end: usize, fam: Family) -> u8 {
 
     let width = pre[..pre.len() - trimmed.len()].bytes().map(|b| if b == b'\t' { 4 } else { 1 }).sum::<usize>();
     let shallow = |s: u8| if width <= 4 { s } else { LOCAL.min(s) };
-    let bound = last_word(trimmed, |w| BINDINGS.contains(&w));
+    let bound = last_word(trimmed, |w| {
+        BINDINGS.contains(&w) || fam == Family::TypeFirst && matches!(w, "public" | "private" | "protected")
+    });
     // `&mut T` and `x: mut T` pass something mutable, and only `let mut x` binds it.
     let binds = |&(at, w): &(usize, &str)| {
         let before = trimmed[..at].trim_end();
@@ -279,8 +283,12 @@ pub fn def_strength(line: &str, start: usize, end: usize, fam: Family) -> u8 {
                 && gap.trim_end().ends_with('.')
                 && !gap.contains(['=', '(', ':'])
                 && !words(gap).any(|w| w == "by");
-        let typed = fam == Family::Go || after_ident.is_empty() || after_ident == "by";
+        let typed = fam == Family::Go
+            || after_ident.is_empty()
+            || after_ident == "by"
+            || fam == Family::Kotlin && after.starts_with("get(");
         if direct
+            && BINDINGS.contains(&w)
             && gap.starts_with([' ', '\t'])
             && typed
             && (!after.is_empty() || fam == Family::Kotlin)
@@ -290,11 +298,12 @@ pub fn def_strength(line: &str, start: usize, end: usize, fam: Family) -> u8 {
         }
         // `public static final String NAME = ...`
         let plain =
-            gap.chars().all(|c| is_ident(c) || " \t*&<>,[]".contains(c)) && gap.ends_with([' ', '\t', '*', '&']);
+            gap.chars().all(|c| is_ident(c) || " \t*&<>,[]?.@".contains(c)) && gap.ends_with([' ', '\t', '*', '&']);
         if fam == Family::TypeFirst
             && plain
             && !gap.trim().is_empty()
-            && after.starts_with(['=', ';', '['])
+            && (after.starts_with(['=', ';'])
+                || after.starts_with('[') && BINDINGS.contains(&w) && !gap.contains(['?', '.', '@']))
             && !after.starts_with("==")
         {
             return shallow(VALUE);
@@ -313,12 +322,13 @@ pub fn def_strength(line: &str, start: usize, end: usize, fam: Family) -> u8 {
                 let product = [" * ", " & ", " && "].iter().any(|op| trimmed.contains(op))
                     && !after.trim_end().ends_with('{')
                     && !words(trimmed).next().is_some_and(|w| C_TYPE_WORDS.contains(&w));
+                let generic = trimmed.contains('<') && trimmed.contains('>');
                 let expression = argument
                     || indented && product
                     || CONTROL.contains(&&line[start..end])
                     || trimmed.starts_with(|c: char| c.is_ascii_digit())
                     || trimmed.starts_with("&&")
-                    || trimmed.contains(" ? ");
+                    || trimmed.contains(" ? ") && !trimmed.contains(" ? extends ");
                 let named = trimmed.trim_end().ends_with('~') || words(trimmed).next().is_some();
                 let typed = named
                     && !expression
@@ -326,13 +336,18 @@ pub fn def_strength(line: &str, start: usize, end: usize, fam: Family) -> u8 {
                     && trimmed.chars().all(|c| is_ident(c) || " \t_*&:<>,[]~@?.".contains(c))
                     // A lone colon introduces a supertype or an annotation, not a return type.
                     && !trimmed.replace("::", "").contains(':')
-                    && !words(trimmed).any(|w| NOT_TYPES.contains(&w));
+                    // A Java type parameter or wildcard can have an upper bound.
+                    && !words(trimmed).any(|w| NOT_TYPES.contains(&w) && !(w == "extends" && generic));
                 // The return type of a C function may stand alone on the line above.
                 let alone = pre.is_empty() && !after.trim_end().ends_with([';', ',']);
                 if typed || alone {
                     // A constructor repeats the name of its type, and the type is the better answer.
+                    let modifiers = trimmed
+                        .find('<')
+                        .filter(|&i| skip_generics(&trimmed[i..]).is_empty())
+                        .map_or(trimmed, |i| &trimmed[..i]);
                     let constructor = trimmed.trim_end().ends_with('~')
-                        || words(trimmed).all(|w| CONSTRUCTOR_WORDS.contains(&w))
+                        || words(modifiers).all(|w| CONSTRUCTOR_WORDS.contains(&w))
                         || trimmed.ends_with("::") && words(trimmed).next_back() == line.get(start..end);
                     return if after.trim_end().ends_with(';') {
                         PROTOTYPE
@@ -1109,6 +1124,12 @@ mod tests {
     }
 
     #[test]
+    fn generic_constructors_rank_below_the_class() {
+        assert_eq!(strength("A.java", "    public <T extends View> A(T t) {", "A"), VALUE);
+        assert_eq!(strength("A.java", "    public <T extends View> List<T> views() {", "views"), SCOPE);
+    }
+
+    #[test]
     fn recognises_definitions() {
         for (path, line, name) in [
             ("a.rs", "pub(crate) async fn run<T>(x: T) {", "run"),
@@ -1124,6 +1145,12 @@ mod tests {
             ("a.kt", "    private val cache: Map<String, Int> = mapOf()", "cache"),
             ("a.kt", "val Context.store by lazy {", "store"),
             ("a.kt", "  val afkTimeout", "afkTimeout"),
+            ("a.kt", "  val cache get() = backing", "cache"),
+            ("a.kt", "actual class Player actual constructor(", "Player"),
+            ("A.java", "    private volatile Context context;", "context"),
+            ("A.java", "    public List<? extends View> views = null;", "views"),
+            ("A.java", "    public <T extends View> T find(int id) {", "find"),
+            ("A.java", "    public Map<K, ? extends View> map() {", "map"),
             ("a.ts", "export default function App() {", "App"),
             ("a.ts", "const useThing = () => {", "useThing"),
             ("a.ts", "  async load<T>(id: string): Promise<T> {", "load"),
@@ -1185,6 +1212,10 @@ mod tests {
             ("A.java", "public class A implements Parcelable {", "Parcelable"),
             ("A.java", "class A extends Base {", "Base"),
             ("A.java", "    private final Context context;", "Context"),
+            ("A.java", "    public abstract byte[] digest();", "byte"),
+            ("A.java", "    public Map<String, byte[]> cookies() {", "byte"),
+            ("A.java", "    private Context context;", "Context"),
+            ("a.c", "struct Name actual;", "Name"),
             ("A.java", "    private static List<Integer> ids(String a) {", "List"),
             ("A.java", "    public static final String TAG = \"x\";", "String"),
             ("a.c", "struct foo *bar(int x)", "foo"),
