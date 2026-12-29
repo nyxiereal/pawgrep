@@ -62,7 +62,7 @@ pawgrep index ~/android          # build, or refresh what changed
 pawgrep index --drop ~/android
 ```
 
-The index lives in `~/.local/share/pawgrep` and records which files contain which words. pawgrep still reads the files themselves to rank and print results, so it never shows old text, but files added since the last refresh are missing. Trees under 20,000 files are always scanned live, even when an index exists.
+The index lives in `~/.local/share/pawgrep` and records which files contain which words, and which names each file defines. pawgrep still reads the files themselves to rank and print results, so it never shows old text, but files added since the last refresh are missing. Trees under 20,000 files are always scanned live, even when an index exists.
 
 ## Measurements
 
@@ -71,9 +71,9 @@ These compare pawgrep 0.1.0 with zvec-grep 0.3.1 (Potion Code embeddings, hybrid
 | Android tree | pawgrep | zvec-grep |
 |---|---:|---:|
 | Files indexed | 1,878,336 | 749,063 |
-| Written during a full build | 1.02 GB | 1,584 GB |
-| Peak RAM during a full build | 165 MB | not measured |
-| Index size | 0.50 GB | 106 GB |
+| Written during a full build | 1.25 GB | 1,584 GB |
+| Peak RAM during a full build | 167 MB | not measured |
+| Index size | 0.61 GB | 106 GB |
 
 For ranking, each query is the subject of a real commit, and a hit means that a file changed by that commit is in the top five.
 
@@ -81,7 +81,7 @@ For ranking, each query is the subject of a real commit, and a hit means that a 
 |---|---:|---:|---:|
 | Four repositories used to check parameters | 280 | 0.75 | 0.62 |
 | Six other repositories | 279 | 0.75 | 0.68 |
-| Android tree | 54 | 0.44 | 0.33 |
+| Android tree | 54 | 0.48 | 0.33 |
 
 pawgrep matches words, not meaning. If the query and the code share no words, it finds nothing useful.
 
