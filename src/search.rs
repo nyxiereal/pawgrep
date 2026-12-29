@@ -11,6 +11,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Instant;
 
+const BM25_K1: f32 = 3.0;
 const CANDIDATES: usize = 60;
 /// Files read per query on an indexed tree. The index knows which words a file has, not how often.
 const INDEXED_READS: usize = 1500;
@@ -210,10 +211,12 @@ pub fn search(root: &Path, query: &str, limit: usize, deadline: Instant) -> Resu
     let mean = mean.max(1) as f32;
     let wants_tests = m.terms.iter().any(|t| matches!(t.text.as_str(), "test" | "spec" | "fixture"));
 
+    // Give every query word a vote at file level, even when it is common in the project.
+    let all_weight = n as f32 + all_idf;
     let mut ranked: Vec<(f32, &Hit)> = hits
         .iter()
         .map(|h| {
-            let norm = 1.2 * (0.4 + 0.6 * h.len as f32 / mean);
+            let norm = BM25_K1 * (0.5 + 0.5 * h.len as f32 / mean);
             let (mut score, mut covered) = (0.0, 0.0);
             let mut in_path = [0.0f32; MAX_TERMS];
             let name_at = h.rel.rfind('/').map_or(0, |i| i + 1);
@@ -222,12 +225,13 @@ pub fn search(root: &Path, query: &str, limit: usize, deadline: Instant) -> Resu
             });
             for t in 0..n {
                 let c = f32::from(h.tf[t]);
-                score += idf[t] * (in_path[t] + c * 2.2 / (c + norm));
+                let weight = 1.0 + idf[t];
+                score += weight * (in_path[t] + c * (BM25_K1 + 1.0) / (c + norm));
                 if c > 0.0 || in_path[t] > 0.0 {
-                    covered += idf[t];
+                    covered += weight;
                 }
             }
-            (score * (0.4 + 0.6 * covered / all_idf) * path_weight(&h.rel, wants_tests), h)
+            (score * (0.7 + 0.3 * covered / all_weight) * path_weight(&h.rel, wants_tests), h)
         })
         .collect();
     ranked.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.rel.cmp(&b.1.rel)));
@@ -241,7 +245,7 @@ pub fn search(root: &Path, query: &str, limit: usize, deadline: Instant) -> Resu
             continue;
         }
         let mut p = passage(&m, &idf, &String::from_utf8_lossy(&buf), &h.rel);
-        p.score = score / top + 0.5 * p.score / all_idf * path_weight(&h.rel, wants_tests);
+        p.score = score / top + p.score / all_idf * path_weight(&h.rel, wants_tests);
         p.rel.clone_from(&h.rel);
         places.push(p);
     }
@@ -309,14 +313,28 @@ fn passage(m: &Matcher, idf: &[f32], text: &str, rel: &str) -> Place {
         })
         .collect();
 
+    // Count each term once across all definition names, and once on the strongest line.
+    let (mut line_score, mut peak) = (0.0, 0.0f32);
+    let mut defined = 0u32;
+    let mut definition_score = 0.0;
     let mut counts = vec![0u32; idf.len()];
     let mut named = vec![0u32; idf.len()];
     let (mut best, mut span) = (0.0f32, (0, 0));
     let mut lo = 0;
     for hi in 0..hits.len() {
         let (line, t) = hits[hi];
+        if names[hi] && defined & (1 << t) == 0 {
+            defined |= 1 << t;
+            definition_score += idf[t];
+        }
+        line_score += idf[t];
         counts[t] += 1;
         named[t] += u32::from(names[hi]);
+        if hits.get(hi + 1).is_some_and(|h| h.0 == line) {
+            continue;
+        }
+        peak = peak.max(line_score);
+        line_score = 0.0;
         while hits[lo].0 + WINDOW <= line {
             counts[hits[lo].1] -= 1;
             named[hits[lo].1] -= u32::from(names[lo]);
@@ -343,36 +361,30 @@ fn passage(m: &Matcher, idf: &[f32], text: &str, rel: &str) -> Place {
     }
     let (first, last) = (hits[span.0].0, hits[span.1].0);
 
-    // Show the two lines that carry the most distinct query weight.
-    let mut weights: Vec<(f32, usize)> = Vec::new();
-    let mut i = span.0;
-    while i <= span.1 {
-        let line = hits[i].0;
-        let mut seen = [false; MAX_TERMS];
-        let mut w = 0.0;
-        while i <= span.1 && hits[i].0 == line {
-            if !std::mem::replace(&mut seen[hits[i].1], true) {
-                w += idf[hits[i].1];
-            }
-            i += 1;
+    // Each term already occurs at most once per line.
+    let mut strongest = 0.0;
+    let mut at = first;
+    for group in hits[span.0..=span.1].chunk_by(|a, b| a.0 == b.0) {
+        let weight = group.iter().map(|&(_, t)| idf[t]).sum::<f32>();
+        if weight > strongest {
+            (strongest, at) = (weight, group[0].0);
         }
-        weights.push((w, line));
     }
-    weights.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
-    let label = enclosing(&code, weights[0].1, fam);
-    weights.truncate(2);
-    weights.sort_by_key(|w| w.1);
-    let shown = weights
-        .iter()
-        .filter(|w| Some(w.1) != label)
-        .map(|w| (w.1 + 1, clip(lines[w.1].trim(), 110).to_string()))
-        .collect();
+    let label = enclosing(&code, at, fam);
+    let shown = if label == Some(at) { Vec::new() } else { vec![(at + 1, clip(lines[at].trim(), 110).to_string())] };
     Place {
         start: first + 1,
         end: last + 1,
-        label: label.map(|l| clip(lines[l].trim(), 110).trim_end_matches('{').trim_end().to_string()),
+        label: label.map(|l| {
+            if l != at
+                && let Some((s, e)) = defined_name(code[l], fam)
+            {
+                return code[l][s..e].to_string();
+            }
+            clip(lines[l].trim(), 110).trim_end_matches('{').trim_end().to_string()
+        }),
         lines: shown,
-        score: best,
+        score: 0.5 * best + 0.6 * peak + 0.4 * definition_score,
         ..empty
     }
 }
@@ -404,4 +416,25 @@ pub fn render(found: &Found) -> String {
 /// Path terms, kept apart from content terms in the index.
 pub fn path_terms(rel: &str, buf: &mut String, mut f: impl FnMut(&str)) {
     each_term(rel.as_bytes(), buf, |t, _| f(t));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rewards_terms_together_and_in_definition_names() {
+        let m = Matcher::new(query_terms("parse message")).unwrap();
+        let rank = |text| passage(&m, &[1.0, 1.0], text, "lib.rs");
+        let apart = rank("parse();\nmessage();");
+        let together = rank("parse_message();");
+        let definition = rank("fn parse_message() {}");
+        assert!(apart.score < together.score && together.score < definition.score);
+        assert!(definition.lines.is_empty());
+        assert_eq!(definition.label.as_deref(), Some("fn parse_message() {}"));
+
+        let p = rank("fn handle(input: String) {\n    parse();\n    parse_message();\n}");
+        assert_eq!(p.label.as_deref(), Some("handle"));
+        assert_eq!(p.lines, [(3, "parse_message();".to_string())]);
+    }
 }
