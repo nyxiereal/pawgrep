@@ -471,12 +471,12 @@ pub fn import_lines(code: &[&str]) -> Vec<bool> {
     let (mut depth, mut left) = (0i32, 0);
     code.iter()
         .map(|line| {
-            let l = line.trim_start();
-            let starts = ["import ", "from ", "use ", "pub use ", "using ", "package ", "#include"]
-                .iter()
-                .any(|k| l.starts_with(k));
+            let l = line.trim_ascii_start().trim_start();
             if depth <= 0 || left == 0 {
                 (depth, left) = (0, 300);
+                let starts = ["import ", "from ", "use ", "pub use ", "using ", "package ", "#include"]
+                    .iter()
+                    .any(|k| l.starts_with(k));
                 if !starts {
                     return false;
                 }
@@ -516,7 +516,6 @@ fn passage(m: &Matcher, idf: &[f32], text: &str, rel: &str) -> (Vec<Place>, f32)
     let (fam, masked) = (family(rel), mask(text, rel));
     let mut code = Vec::with_capacity(memchr::memchr_iter(b'\n', masked.as_bytes()).count() + 1);
     code.extend(masked.lines());
-    let imports = import_lines(&code);
     let base = masked.as_ptr() as usize;
     let original = |i: usize| {
         let start = code[i].as_ptr() as usize - base;
@@ -529,11 +528,7 @@ fn passage(m: &Matcher, idf: &[f32], text: &str, rel: &str) -> (Vec<Place>, f32)
         by_line[line] |= 1 << t;
     });
     let mut hits: Vec<_> = by_line.into_iter().enumerate().filter(|&(_, terms)| terms != 0).collect();
-    let import_only = hits.iter().all(|&(l, _)| imports[l]);
-    if !import_only {
-        hits.retain(|&(l, _)| !imports[l]);
-    }
-    if hits.is_empty() {
+    let Some(&(last, _)) = hits.last() else {
         let empty = Place {
             rel: rel.to_string(),
             start: 1,
@@ -543,6 +538,11 @@ fn passage(m: &Matcher, idf: &[f32], text: &str, rel: &str) -> (Vec<Place>, f32)
             score: 0.0,
         };
         return (vec![empty], 0.0);
+    };
+    let imports = import_lines(&code[..=last]);
+    let import_only = hits.iter().all(|&(l, _)| imports[l]);
+    if !import_only {
+        hits.retain(|&(l, _)| !imports[l]);
     }
     let weight = |mut terms: u32| {
         let mut sum = 0.0;
