@@ -585,3 +585,41 @@ fn refresh_skips_unreadable_directories() {
     }
     fs::set_permissions(dir, perms).unwrap();
 }
+
+#[test]
+fn unchanged_refresh_verifies_the_base_and_delta_without_rewriting_them() {
+    use std::os::unix::fs::FileExt;
+    use std::time::UNIX_EPOCH;
+    let e = Env::new();
+    e.fill();
+    e.ok(&["index"]);
+    let data = e.dir.path().join("data");
+    let dir = index_files(&data)[0].parent().unwrap().to_owned();
+    for has_delta in [false, true] {
+        let base = dir.join("base.idx");
+        let delta = dir.join("delta.idx");
+        let newest = if has_delta { &delta } else { &base };
+        fs::File::options().write(true).open(newest).unwrap().write_all_at(&0u64.to_le_bytes(), 8).unwrap();
+        fs::File::open(&base).unwrap().set_modified(UNIX_EPOCH).unwrap();
+        let segments = || (fs::read(&base).unwrap(), fs::read(&delta).ok());
+        let before = segments();
+        assert_eq!(before.1.is_some(), has_delta);
+        assert!(e.ok(&["playback"]).contains("note: index is"));
+        fs::create_dir(dir.join("blocked.tmp")).unwrap();
+        assert!(!e.run(&["index"]).0);
+        fs::remove_dir(dir.join("blocked.tmp")).unwrap();
+        assert_eq!(fs::metadata(&base).unwrap().modified().unwrap(), UNIX_EPOCH);
+        assert!(e.ok(&["index"]).contains(" 0 indexed, 0 replaced or removed, 0.0 MB written"));
+        assert_eq!(segments(), before);
+        assert!(!e.ok(&["playback"]).contains("note: index is"));
+        if !has_delta {
+            e.write("src/net.rs", "fn renamed_connector() {}");
+            e.write("src/added.rs", "fn added_later() {}");
+            fs::remove_file(e.root().join("src/player.rs")).unwrap();
+            assert!(e.ok(&["index"]).contains(" 2 indexed, 2 replaced or removed"));
+        }
+    }
+    assert!(e.ok(&["def", "renamed_connector"]).contains("src/net.rs"));
+    assert!(e.ok(&["def", "added_later"]).contains("src/added.rs"));
+    assert!(e.ok(&["def", "resume_playback"]).contains("no definition"));
+}

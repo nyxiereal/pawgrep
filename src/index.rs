@@ -811,10 +811,23 @@ pub fn build(root: &Path, force: bool) -> io::Result<Report> {
     }
 }
 
+fn same_delta(root: &Path, dir: &Path, base: u64, fresh: &Listed, tombs: &[u32]) -> bool {
+    let path = dir.join("delta.idx");
+    let Some(delta) = Segment::open(&path, root) else {
+        return fresh.files.is_empty() && tombs.is_empty() && matches!(path.try_exists(), Ok(false));
+    };
+    // Listed and the segment use the same path order and prefix encoding.
+    delta.h[BASE] == base
+        && delta.len() as usize == fresh.files.len()
+        && delta.section(PATHS) == fresh.paths
+        && delta.tombs() == tombs
+        && fresh.files.iter().enumerate().all(|(id, f)| delta.meta(id as u32) == *f)
+}
+
 fn build_once(root: &Path, force: bool) -> io::Result<Report> {
     let dir = dir_for(root);
     fs::create_dir_all(&dir)?;
-    let lock = File::create(dir.join("lock"))?;
+    let lock = File::options().create(true).truncate(false).write(true).open(dir.join("lock"))?;
     // SAFETY: flock on a descriptor this function owns.
     if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
         return Err(io::Error::other("another process is indexing this tree"));
@@ -825,14 +838,12 @@ fn build_once(root: &Path, force: bool) -> io::Result<Report> {
             fs::remove_file(e.path())?;
         }
     }
+    let started = SystemTime::now();
     let (mut parts, incomplete) = list(root)?;
     let files = parts.iter().map(|p| p.files.len()).sum();
     let base = if force { None } else { Segment::open(&dir.join("base.idx"), root) };
     let mut report = Report { files, changed: files, removed: 0, full: true, written: 0, size: 0 };
     if let Some(b) = base {
-        if incomplete {
-            return Err(io::Error::other("could not list all files, keeping the previous index"));
-        }
         let mut fresh = Listed::default();
         let mut tombs = Vec::new();
         let mut id = 0;
@@ -867,7 +878,16 @@ fn build_once(root: &Path, force: bool) -> io::Result<Report> {
             Ok(())
         })?;
         tombs.extend(id..b.len());
-        if fresh.files.len().max(tombs.len()) <= limit {
+        let small = fresh.files.len().max(tombs.len()) <= limit;
+        if small && same_delta(root, &dir, b.h[BASE], &fresh, &tombs) {
+            (report.changed, report.removed, report.full) = (0, 0, false);
+            if !incomplete {
+                // A verification updates the age without modifying bytes mapped by readers.
+                let _ = File::open(dir.join("base.idx")).and_then(|f| f.set_modified(started));
+            }
+        } else if incomplete {
+            return Err(io::Error::other("could not list all files, keeping the previous index"));
+        } else if small {
             (report.changed, report.removed, report.full) = (fresh.files.len(), tombs.len(), false);
             let base = b.h[BASE];
             drop(b);
@@ -923,7 +943,12 @@ impl Index {
 
     pub fn age_note(&self) -> String {
         let made = self.delta.as_ref().map_or(self.base.h[CREATED], |d| d.h[CREATED]);
-        match now().saturating_sub(made) / 3600 {
+        let now = now();
+        if now.saturating_sub(made) < 3600 {
+            return String::new();
+        }
+        let verified = fs::metadata(dir_for(&self.root).join("base.idx")).map_or(0, |m| m.mtime().max(0) as u64);
+        match now.saturating_sub(made.max(verified)) / 3600 {
             0 => String::new(),
             h if h < 48 => format!("note: index is {h}h old, newer files are missing\n"),
             h => format!("note: index is {} days old, newer files are missing. Run `pawgrep index`.\n", h / 24),
