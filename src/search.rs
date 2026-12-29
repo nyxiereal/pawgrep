@@ -27,6 +27,7 @@ pub struct Matcher {
     terms: Vec<Term>,
     ac: AhoCorasick,
     letters_only: bool,
+    exact_stem: Vec<bool>,
     finders: Vec<Finder<'static>>,
 }
 
@@ -45,7 +46,8 @@ impl Matcher {
             Vec::new()
         };
         let letters_only = terms.iter().all(|t| t.text.bytes().all(|b| b.is_ascii_lowercase()));
-        Ok(Self { terms, ac, finders, letters_only })
+        let exact_stem = terms.iter().map(|t| stem(&t.text) == t.text).collect();
+        Ok(Self { terms, ac, finders, letters_only, exact_stem })
     }
 
     /// Call `f(offset, term)` for every term in `b`, by the same rules as `each_term`.
@@ -67,8 +69,12 @@ impl Matcher {
             return false;
         }
         let part = &b[s..part_end(b, s)];
-        if part.len() > MAX_WORD {
+        if part.len() < term.text.len() || part.len() > MAX_WORD {
             return false;
+        }
+        // The finder already compared these bytes. Stemming a stem can shorten it again.
+        if part.len() == term.text.len() {
+            return self.exact_stem[t];
         }
         let mut low = [0u8; MAX_WORD];
         let word = &mut low[..part.len()];
@@ -754,6 +760,14 @@ mod tests {
         let p = rank("fn handle(input: String) {\n    parse();\n    parse_message();\n}");
         assert_eq!(p.label.as_deref(), Some("handle"));
         assert_eq!(p.lines, [(3, "parse_message();".to_string())]);
+    }
+
+    #[test]
+    fn exact_matches_still_need_the_same_stem() {
+        let m = Matcher::new(query_terms("playinged")).unwrap();
+        let mut hits = Vec::new();
+        m.each(b"playing playinged", |at, _| hits.push(at));
+        assert_eq!(hits, [8]);
     }
 
     #[test]
