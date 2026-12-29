@@ -385,6 +385,7 @@ fn best_sections(h: &Hit, buf: &[u8], m: &Matcher, idf: &[f32]) -> Vec<Place> {
     ranked.sort_unstable_by_key(|r| r.1);
     let mut out = Vec::new();
     let mut offset = 0;
+    let mut previous_end = 0;
     let mut file_score = 0.0f32;
     let mut lines = 0;
     for (_, i) in ranked {
@@ -392,10 +393,16 @@ fn best_sections(h: &Hit, buf: &[u8], m: &Matcher, idf: &[f32]) -> Vec<Place> {
         let start = (i * SECTION).min(buf.len());
         let end = if h.sections.is_empty() { buf.len() } else { ((i + 1) * SECTION).min(buf.len()) };
         let start = memchr::memrchr(b'\n', &buf[..start]).map_or(0, |i| i + 1);
-        let end = memchr::memchr(b'\n', &buf[end..]).map_or(buf.len(), |i| end + i + 1);
-        if start == end {
+        // A single long line can fill several sections. Score each distinct slice once.
+        let end = if end < previous_end {
+            previous_end
+        } else {
+            memchr::memchr(b'\n', &buf[end..]).map_or(buf.len(), |i| end + i + 1)
+        };
+        if start == end || start == offset && end == previous_end {
             continue;
         }
+        previous_end = end;
         lines += memchr::memchr_iter(b'\n', &buf[offset..start]).count();
         offset = start;
         let (places, context) = passage(m, idf, &crate::text::source(&buf[start..end]), &h.rel);
@@ -764,6 +771,18 @@ mod tests {
         let found = search(root.path(), "UserProfile", 1, Instant::now() + std::time::Duration::from_secs(5)).unwrap();
         assert_eq!(found.places[0].rel, "model.kt");
         assert_eq!(found.places[0].start, 1);
+    }
+
+    #[test]
+    fn sections_sharing_a_long_line_keep_their_distinct_hits() {
+        let m = Matcher::new(query_terms("token")).unwrap();
+        let mut text = "fn token() {}\n".to_owned();
+        text.push_str(&"token ".repeat(SECTION));
+        text.push_str("\nfn token() {}\n");
+        text.push_str(&"\n".repeat(SECTION * MAX_SECTIONS));
+        let hit = count(&m, Path::new("."), Path::new("x.rs"), text.as_bytes()).unwrap();
+        let places = best_sections(&hit, text.as_bytes(), &m, &[1.]);
+        assert_eq!(places.iter().map(|p| p.start).collect::<Vec<_>>(), [1, 3, 2]);
     }
 
     #[test]
