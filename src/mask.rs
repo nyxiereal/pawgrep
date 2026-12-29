@@ -38,7 +38,8 @@ pub fn mask(text: &str, path: &str) -> String {
     if fam == Family::Text {
         return text.to_string();
     }
-    let ext = path.rsplit_once('.').map_or("", |x| x.1);
+    let ext = path.rsplit_once('.').map_or("", |x| x.1).to_ascii_lowercase();
+    let ext = ext.as_str();
     let hash = matches!(fam, Family::Shell)
         || matches!(ext, "py" | "pyi" | "rb" | "ex" | "exs" | "nim" | "jl" | "php" | "nix" | "r");
     let dashes = matches!(ext, "lua" | "sql" | "hs");

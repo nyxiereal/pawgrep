@@ -63,6 +63,27 @@ const CONSTRUCTOR_WORDS: &[&str] =
 /// Script keywords that a parenthesis and a block can follow.
 const SCRIPT_CONTROL: &[&str] =
     &["if", "for", "while", "switch", "catch", "with", "function", "super", "return", "await"];
+const C_TYPE_WORDS: &[&str] = &[
+    "static",
+    "inline",
+    "const",
+    "struct",
+    "enum",
+    "union",
+    "void",
+    "char",
+    "int",
+    "unsigned",
+    "signed",
+    "long",
+    "short",
+    "extern",
+    "virtual",
+    "constexpr",
+    "bool",
+    "float",
+    "double",
+];
 const NOT_TYPES: &[&str] = &[
     "return",
     "new",
@@ -277,10 +298,16 @@ pub fn def_strength(line: &str, start: usize, end: usize, fam: Family) -> u8 {
                 // `ready && check(x)` is an expression, and `void * alloc(x)` is not.
                 let argument =
                     after.trim_end().ends_with(',') && after.matches('(').count() == after.matches(')').count();
+                // Indented, `a * check(b)` is usually the rest of an expression, unless it opens a body or names a C type.
+                let indented = pre.len() > trimmed.len();
+                let product = (trimmed.contains(" * ") || trimmed.contains(" & "))
+                    && !after.trim_end().ends_with('{')
+                    && !words(trimmed).next().is_some_and(|w| C_TYPE_WORDS.contains(&w));
                 let expression = argument
+                    || indented && (product || trimmed.contains(" && "))
+                    || NOT_TYPES.contains(&&line[start..end])
                     || trimmed.starts_with(|c: char| c.is_ascii_digit())
                     || trimmed.starts_with("&&")
-                    || trimmed.contains(" && ")
                     || trimmed.contains(" ? ");
                 let named = trimmed.trim_end().ends_with('~') || words(trimmed).next().is_some();
                 let typed = named
@@ -470,7 +497,8 @@ pub fn body_within(lines: &[&str], start: usize, fam: Family, limit: usize) -> O
     let mut lists = false;
     for n in start..lines.len().min(start + limit) {
         let line = lines[n];
-        let next = lines.get(n + 1).map_or("", |l| l.trim_start());
+        // A comment between two parts of a definition is blank here. The limit keeps long blank runs cheap.
+        let next = lines[n + 1..].iter().take(32).map(|l| l.trim_start()).find(|l| !l.is_empty()).unwrap_or("");
         let carries_on = |rest: &str| {
             rest.starts_with(['{', '.', '=', '?', ',', '|', '&', '[', '>', ':'])
                 || words(rest).next().is_some_and(|w| {
@@ -877,7 +905,7 @@ pub fn definition(root: &Path, symbol: &str, deadline: Instant) -> Result<String
         return Ok(out.trim_end().to_string());
     }
     if ties > 1 {
-        let _ = writeln!(out, "{ties} equally good matches, in no order. `Owner.{name}` picks one:");
+        let _ = writeln!(out, "{ties} equally good matches, in no order. `Owner.{name}` or a narrower root picks one:");
     }
     for d in &defs[..ties] {
         let path = rel(&d.path);
@@ -1031,6 +1059,8 @@ mod tests {
             ("a.c", "static void * alloc_buf(size_t n) {", "alloc_buf"),
             ("a.cc", "int & get_ref(int *p) {", "get_ref"),
             ("a.cc", "Widget&& take_widget() {", "take_widget"),
+            ("a.cc", "int && get_rref(int *p) {", "get_rref"),
+            ("a.cc", "    virtual const Foo * get_foo() const {", "get_foo"),
             ("a.c", "typedef void (*init_t)(void);", "init_t"),
             ("a.cc", "void Foo::bar(int x) {", "bar"),
             ("a.cc", "Widget::Widget(int x) {", "Widget"),
@@ -1082,6 +1112,8 @@ mod tests {
             ("a.c", "    * check(s)", "check"),
             ("a.c", "    4 * transform(x),", "transform"),
             ("a.c", "    size * transform(x),", "transform"),
+            ("a.c", "        a * check_mul(b)", "check_mul"),
+            ("a.c", "    ORDER * sizeof( int ) );", "sizeof"),
             ("a.ps1", "function Get-FreePort([int]$port) {", "Get"),
             ("a.py", "x = 1  # def parse(", "parse"),
             ("a.rs", "fn outline(out: &mut String, lines: &[&str]) {", "String"),
@@ -1132,6 +1164,9 @@ mod tests {
             ("a.ts", "const f = (x: { a: 1 }): { b: 2 } => {\n  return 'a } b'\n}\nfoo", 2),
             ("a.ts", "type A =\n  | { t: 1 }\n  | { t: 2 };\nfoo", 2),
             ("a.ts", "async function g(\n  id: string,\n): Promise<\n  | { a: 1 }\n  | null\n> {\n  x();\n}\nfoo", 7),
+            ("a.ts", "type State =\n  | { a: 1 }\n  /** Note. */\n  | { b: 1 }\n  | { c: 1 };\nfoo", 4),
+            ("a.c", "int f(int x)\n// Note.\n{\n  a();\n}\nint g;", 4),
+            ("a.kt", "val a = 1\n\n// Note.\nval b = 2", 0),
             ("a.go", "func f(d <-chan struct{}) interface{} {\n\treturn 1\n}\nx", 2),
             ("a.java", "public class A\n    extends B {\n  int x;\n}\nx", 3),
         ] {
