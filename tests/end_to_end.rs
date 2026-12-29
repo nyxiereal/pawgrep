@@ -287,3 +287,56 @@ fn import_only_matches_point_at_the_import() {
     e.write("src/imp.rs", &format!("{}use foo::bar::kettle;\n", "\n".repeat(50)));
     assert!(e.ok(&["kettle"]).starts_with("src/imp.rs:51-51"));
 }
+
+#[test]
+fn hidden_files_stay_private() {
+    let e = Env::new();
+    e.write(".env", "SECRET_TOKEN=1\n");
+    e.write(".git", "gitdir: /elsewhere\n");
+    e.write(".github/workflows/ci.yml", "name: release_pipeline\n");
+    assert_eq!(e.ok(&["SECRET_TOKEN"]).trim(), "no matches");
+    assert_eq!(e.ok(&["gitdir"]).trim(), "no matches");
+    assert!(e.ok(&["release", "pipeline"]).starts_with(".github/workflows/ci.yml:1-1"));
+}
+
+#[test]
+fn definition_reads_files_with_invalid_utf8() {
+    let e = Env::new();
+    fs::write(e.root().join("src/mix.rs"), b"// \xff\xfe\n\nfn after_bad() {}\n").unwrap();
+    assert!(e.ok(&["def", "after_bad"]).starts_with("src/mix.rs:3-3"));
+}
+
+#[test]
+fn only_one_of_many_daemons_wins() {
+    let e = Env::new();
+    for _ in 0..20 {
+        let mut all: Vec<_> =
+            (0..6).map(|_| Daemon(e.cmd(&["daemon"]).stderr(Stdio::null()).spawn().unwrap())).collect();
+        let t = Instant::now();
+        let alive = |all: &mut Vec<Daemon>| {
+            all.iter_mut().filter_map(|d| d.0.try_wait().unwrap().is_none().then_some(())).count()
+        };
+        while alive(&mut all) > 1 {
+            assert!(t.elapsed() < Duration::from_secs(5), "two daemons are running");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(alive(&mut all), 1);
+    }
+}
+
+#[test]
+fn relay_answers_malformed_messages() {
+    let e = Env::new();
+    let mut p = e.cmd(&["mcp"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let mut stdin = p.stdin.take().unwrap();
+    stdin.write_all(b"\xff\xfe\n{\"id\":2}\n{\"id\":9,\"result\":{}}\n{\"method\":\"notifications/x\"}\n").unwrap();
+    writeln!(stdin, "{}", json!({"id": 3, "method": "initialize", "params": {"protocolVersion": "1999-01-01"}}))
+        .unwrap();
+    drop(stdin);
+    let out: Vec<Value> =
+        BufReader::new(p.stdout.take().unwrap()).lines().map(|l| serde_json::from_str(&l.unwrap()).unwrap()).collect();
+    assert!(p.wait().unwrap().success());
+    assert_eq!(out.len(), 3, "{out:?}");
+    assert_eq!((&out[0]["error"]["code"], &out[1]["error"]["code"]), (&json!(-32700), &json!(-32600)));
+    assert_eq!(out[2]["result"]["protocolVersion"], "2025-06-18");
+}

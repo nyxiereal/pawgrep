@@ -471,7 +471,7 @@ struct Def {
 }
 
 fn scan(path: &Path, rel: &str, buf: &[u8], symbol: &str, owner: Option<&str>, out: &mut Vec<Def>) {
-    let Ok(text) = std::str::from_utf8(buf) else { return };
+    let text = &*String::from_utf8_lossy(buf);
     if !text.contains(symbol) {
         return;
     }

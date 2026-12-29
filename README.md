@@ -44,13 +44,13 @@ Cursor (`~/.cursor/mcp.json`) and Antigravity (`~/.gemini/config/mcp_config.json
 
 ## How it works
 
-`search` reads every text file that `.gitignore` allows, splits identifiers such as `DefaultStreamResolver` into words, and reduces words to a stem so that `resolving` matches `resolver`. It ranks files with BM25 plus file name matches, then picks the best 30-line window in each leading file.
+`search` reads every text file that `.gitignore` allows. It skips hidden files such as `.env`, except CI folders like `.github`. It splits identifiers such as `DefaultStreamResolver` into words and reduces words to a stem so that `resolving` matches `resolver`. It ranks files with BM25 plus file name matches, then picks the best 30-line window in each leading file.
 
 `definition` recognises definitions by the shape of the line, not with a parser per language. It handles common languages and can miss unusual syntax.
 
 Each agent runs `pawgrep mcp`, a relay that uses about 4 MB of RAM. All searches run in one daemon that systemd starts on the first call. The daemon exits after five idle minutes, runs two searches at a time, and is limited to 256 MB of RAM and low CPU and disk priority. Without the daemon, the relay searches by itself.
 
-pawgrep refuses to search `/`, your home directory or a mount point.
+pawgrep refuses to search `/`, your home directory, or a directory that is or contains a mount point. Inside a repository it skips anything mounted there.
 
 ## Huge trees
 

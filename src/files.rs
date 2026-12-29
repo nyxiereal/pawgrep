@@ -9,22 +9,7 @@ use std::time::Instant;
 
 pub const MAX_FILE: u64 = 1 << 20;
 
-const SKIP_DIRS: &[&str] = &[
-    ".git",
-    ".repo",
-    ".hg",
-    ".svn",
-    ".jj",
-    ".zvec-grep",
-    ".gradle",
-    ".idea",
-    ".kotlin",
-    ".venv",
-    ".cache",
-    ".next",
-    "node_modules",
-    "__pycache__",
-];
+const SKIP_DIRS: &[&str] = &["node_modules", "__pycache__"];
 const SKIP_FILES: &[&str] = &[
     "Cargo.lock",
     "package-lock.json",
@@ -100,12 +85,21 @@ pub fn threads() -> usize {
     std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 8)
 }
 
-fn wanted(e: &DirEntry) -> bool {
+/// Hidden names worth searching. Others often hold credentials, such as `.env`.
+const HIDDEN_OK: &[&str] = &[".github", ".gitlab", ".gitlab-ci.yml", ".circleci", ".forgejo", ".gitea", ".buildkite"];
+
+fn wanted(e: &DirEntry, mounts: &[PathBuf]) -> bool {
     let name = e.file_name().to_string_lossy();
+    if e.depth() == 0 {
+        return true;
+    }
+    if name.starts_with('.') && !HIDDEN_OK.contains(&&*name) {
+        return false;
+    }
     if e.file_type().is_some_and(|t| t.is_dir()) {
         // AOSP has no top-level .gitignore to exclude its build output.
         let aosp_out = name == "out" && e.path().parent().is_some_and(|p| p.join(".repo").exists());
-        return e.depth() == 0 || !(aosp_out || SKIP_DIRS.contains(&&*name));
+        return !(aosp_out || SKIP_DIRS.contains(&&*name) || mounts.iter().any(|m| m == e.path()));
     }
     if SKIP_FILES.contains(&&*name) {
         return false;
@@ -138,8 +132,15 @@ pub fn walk<T: Send>(
     }
     let done = Mutex::new(Vec::new());
     let late = AtomicBool::new(false);
-    WalkBuilder::new(root).hidden(false).require_git(false).threads(threads).filter_entry(wanted).build_parallel().run(
-        || {
+    // Another disk mounted inside a project is not part of it.
+    let mounts = mounts_below(root);
+    WalkBuilder::new(root)
+        .hidden(false)
+        .require_git(false)
+        .threads(threads)
+        .filter_entry(move |e| wanted(e, &mounts))
+        .build_parallel()
+        .run(|| {
             let mut local = Local { value: Some(new()), done: &done };
             let (late, visit) = (&late, &visit);
             Box::new(move |entry| {
@@ -155,8 +156,7 @@ pub fn walk<T: Send>(
                 }
                 WalkState::Continue
             })
-        },
-    );
+        });
     (done.into_inner().unwrap_or_default(), late.into_inner())
 }
 
@@ -206,6 +206,12 @@ fn holds_mount(path: &Path) -> bool {
     if path.join(".git").exists() || path.join(".repo").exists() {
         return false;
     }
+    !mounts_below(path).is_empty()
+}
+
+/// Mount points at or below `path`.
+fn mounts_below(path: &Path) -> Vec<PathBuf> {
     let table = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
-    table.lines().filter_map(|l| l.split(' ').nth(4)).any(|m| Path::new(&m.replace("\\040", " ")).starts_with(path))
+    let points = table.lines().filter_map(|l| l.split(' ').nth(4)).map(|m| PathBuf::from(m.replace("\\040", " ")));
+    points.filter(|m| m.starts_with(path)).collect()
 }

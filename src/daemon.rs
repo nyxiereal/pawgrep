@@ -2,8 +2,7 @@
 use crate::{defs, files, search};
 use serde_json::{Value, json};
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::os::fd::FromRawFd;
-use std::os::unix::fs::PermissionsExt;
+use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -150,14 +149,21 @@ fn listener() -> io::Result<(UnixListener, bool)> {
         return Ok((unsafe { UnixListener::from_raw_fd(3) }, true));
     }
     let path = socket_path();
-    if UnixStream::connect(&path).is_ok() {
+    // Held until exit, so two daemons starting together cannot replace each other's socket.
+    let lock = std::fs::File::create(path.with_extension("lock"))?;
+    // SAFETY: flock on a descriptor this function owns, and umask has no preconditions.
+    let locked = unsafe {
+        libc::umask(0o077);
+        libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0
+    };
+    std::mem::forget(lock);
+    if !locked || UnixStream::connect(&path).is_ok() {
         return Err(io::Error::other(format!("a daemon already listens on {}", path.display())));
     }
     if path.exists() {
         std::fs::remove_file(&path)?;
     }
     let l = UnixListener::bind(&path)?;
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
     Ok((l, false))
 }
 

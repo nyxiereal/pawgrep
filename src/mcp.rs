@@ -24,6 +24,9 @@ pub fn tools() -> Value {
     ])
 }
 
+/// Protocol versions whose tool calls look the same as here. The first is the default.
+const VERSIONS: &[&str] = &["2025-06-18", "2025-11-25", "2025-03-26", "2024-11-05"];
+
 fn respond(id: &Value, result: Result<Value, (i32, String)>) -> Value {
     match result {
         Ok(r) => json!({"jsonrpc": "2.0", "id": id, "result": r}),
@@ -34,14 +37,17 @@ fn respond(id: &Value, result: Result<Value, (i32, String)>) -> Value {
 /// Answer one message, or `None` for a notification.
 pub fn handle(msg: &Value, cwd: &Path) -> Option<Value> {
     let id = msg.get("id")?;
-    // A reply to a request this server never sends.
-    let method = msg.get("method")?.as_str()?;
+    let Some(method) = msg.get("method").and_then(Value::as_str) else {
+        // A reply to a request this server never sends needs no answer.
+        let reply = msg.get("result").or(msg.get("error")).is_some();
+        return (!reply).then(|| respond(id, Err((-32600, "method is required".into()))));
+    };
     let params = &msg["params"];
     Some(respond(
         id,
         match method {
             "initialize" => Ok(json!({
-                "protocolVersion": params["protocolVersion"].as_str().unwrap_or("2025-06-18"),
+                "protocolVersion": params["protocolVersion"].as_str().filter(|v| VERSIONS.contains(v)).unwrap_or(VERSIONS[0]),
                 "capabilities": {"tools": {}},
                 "serverInfo": {"name": "pawgrep", "version": env!("CARGO_PKG_VERSION")},
             })),
@@ -65,9 +71,9 @@ pub fn serve() -> io::Result<()> {
     let cwd = Arc::new(std::env::current_dir()?);
     let out = Arc::new(Mutex::new(io::stdout()));
     let mut calls: Vec<std::thread::JoinHandle<()>> = Vec::new();
-    for line in io::stdin().lock().lines() {
+    for line in io::stdin().lock().split(b'\n') {
         let line = line?;
-        if line.trim().is_empty() {
+        if line.trim_ascii().is_empty() {
             continue;
         }
         let write = {
@@ -78,7 +84,7 @@ pub fn serve() -> io::Result<()> {
                 let _ = writeln!(o, "{v}").and_then(|()| o.flush());
             }
         };
-        let msg: Value = match serde_json::from_str(&line) {
+        let msg: Value = match serde_json::from_slice(&line) {
             Ok(m) => m,
             Err(e) => {
                 write(respond(&Value::Null, Err((-32700, e.to_string()))));
