@@ -195,18 +195,18 @@ pub fn resolve_root(root: Option<&str>, cwd: &Path) -> Result<PathBuf, String> {
         return Err(format!("{} is not a directory", path.display()));
     }
     let home = std::env::var_os("HOME").and_then(|h| Path::new(&h).canonicalize().ok());
-    if path.parent().is_none() || home.is_some_and(|h| h.starts_with(&path)) || is_mount(&path) {
+    if path.parent().is_none() || home.is_some_and(|h| h.starts_with(&path)) || holds_mount(&path) {
         return Err(format!("{} is too broad. Pass a project directory as root.", path.display()));
     }
     Ok(path)
 }
 
-fn is_mount(path: &Path) -> bool {
+/// True for a mount point, and for a directory such as `/mnt` that has mounts below it.
+fn holds_mount(path: &Path) -> bool {
     // A project bind-mounted into a container is a mount point too, so a repository is always allowed.
     if path.join(".git").exists() || path.join(".repo").exists() {
         return false;
     }
     let table = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
-    let want = path.to_string_lossy().replace(' ', "\\040");
-    table.lines().any(|l| l.split(' ').nth(4) == Some(&want))
+    table.lines().filter_map(|l| l.split(' ').nth(4)).any(|m| Path::new(&m.replace("\\040", " ")).starts_with(path))
 }

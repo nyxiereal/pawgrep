@@ -2,7 +2,7 @@
 use crate::defs::{clip, defined_name, enclosing};
 use crate::files::{self, read_text};
 use crate::index::Index;
-use crate::text::{MAX_TERMS, Term, each_term, is_word, part_end, part_starts, query_terms, stem};
+use crate::text::{MAX_TERMS, MAX_WORD, Term, each_term, is_word, part_end, part_starts, query_terms, stem};
 use aho_corasick::{AhoCorasick, AhoCorasickKind, MatchKind};
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
@@ -44,8 +44,8 @@ impl Matcher {
             } else {
                 part_starts(b, s) && {
                     let part = &b[s..part_end(b, s)];
-                    let mut low = [0u8; 64];
-                    part.len() <= 64 && {
+                    let mut low = [0u8; MAX_WORD];
+                    part.len() <= MAX_WORD && {
                         low[..part.len()].copy_from_slice(part);
                         low[..part.len()].make_ascii_lowercase();
                         std::str::from_utf8(&low[..part.len()]).is_ok_and(|p| stem(p) == term.text)
@@ -270,14 +270,18 @@ fn passage(m: &Matcher, idf: &[f32], text: &str) -> Place {
             hits.push((line, t));
         }
     });
+    // Hits arrive in line order, so each line is checked for a definition once.
+    let (mut checked, mut in_name) = (usize::MAX, [false; MAX_TERMS]);
     let names: Vec<bool> = hits
         .iter()
         .map(|&(l, t)| {
-            defined_name(lines[l]).is_some_and(|(s, e)| {
-                let mut found = false;
-                m.each(&lines[l].as_bytes()[s..e], |_, x| found |= x == t);
-                found
-            })
+            if checked != l {
+                (checked, in_name) = (l, [false; MAX_TERMS]);
+                if let Some((s, e)) = defined_name(lines[l]) {
+                    m.each(&lines[l].as_bytes()[s..e], |_, x| in_name[x] = true);
+                }
+            }
+            in_name[t]
         })
         .collect();
 

@@ -15,6 +15,16 @@ const MAX_REQUEST: u64 = 64 << 10;
 /// Searches running at once. Others wait, so parallel agents cannot multiply CPU and memory use.
 const SLOTS: usize = 2;
 
+/// Identifies this build, so a daemon from before an upgrade can step aside.
+fn build_id() -> &'static str {
+    static ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    ID.get_or_init(|| {
+        let made = std::env::current_exe().and_then(|e| e.metadata()).and_then(|m| m.modified()).ok();
+        let nanos = made.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
+        format!("{}-{nanos}", env!("CARGO_PKG_VERSION"))
+    })
+}
+
 pub fn socket_path() -> PathBuf {
     if let Some(p) = std::env::var_os("PAWGREP_SOCKET") {
         return p.into();
@@ -49,11 +59,14 @@ pub fn run(tool: &str, args: &Value, cwd: &Path) -> Result<String, String> {
 struct State {
     running: usize,
     open: usize,
+    retiring: bool,
     last: Option<Instant>,
 }
 
 #[derive(Default)]
 struct Shared {
+    /// systemd holds the socket and starts a new daemon after this one exits.
+    activated: bool,
     state: Mutex<State>,
     freed: Condvar,
 }
@@ -71,6 +84,9 @@ impl Drop for Open {
         let mut s = self.0.lock();
         s.open -= 1;
         s.last = Some(Instant::now());
+        if s.retiring && s.open == 0 {
+            std::process::exit(0);
+        }
     }
 }
 
@@ -88,6 +104,13 @@ fn answer(shared: &Shared, stream: &UnixStream) -> io::Result<()> {
     let mut line = String::new();
     BufReader::new(stream.take(MAX_REQUEST)).read_line(&mut line)?;
     let result = match serde_json::from_str::<Value>(&line) {
+        // The request goes back unanswered and the caller retries against the new binary.
+        Ok(req) if shared.activated && req["build"].as_str().is_some_and(|b| b != build_id()) => {
+            let mut w = stream;
+            w.write_all(b"{\"stale\":true}\n")?;
+            shared.lock().retiring = true;
+            return Ok(());
+        }
         Ok(req) => {
             let mut s = shared.lock();
             while s.running >= SLOTS {
@@ -131,8 +154,9 @@ fn listener() -> io::Result<(UnixListener, bool)> {
 }
 
 pub fn serve() -> io::Result<()> {
+    build_id();
     let (listener, activated) = listener()?;
-    let shared = Arc::new(Shared::default());
+    let shared = Arc::new(Shared { activated, ..Shared::default() });
     shared.lock().last = Some(Instant::now());
     if activated {
         let shared = shared.clone();
@@ -171,13 +195,21 @@ pub fn call(tool: &str, args: &Value, cwd: &Path) -> Result<String, String> {
     let Ok(stream) = UnixStream::connect(socket_path()) else { return run(tool, args, cwd) };
     let ask = || -> io::Result<Value> {
         stream.set_read_timeout(Some(Duration::from_secs(90)))?;
-        let req = json!({"tool": tool, "args": args, "cwd": cwd});
+        let req = json!({"tool": tool, "args": args, "cwd": cwd, "build": build_id()});
         (&stream).write_all(format!("{req}\n").as_bytes())?;
         let mut line = String::new();
         BufReader::new(&stream).read_line(&mut line)?;
         Ok(serde_json::from_str(&line)?)
     };
-    let reply = ask().map_err(|e| format!("pawgrep daemon: {e}"))?;
+    // A search changes nothing, so any daemon trouble is answered by doing the work here.
+    let reply = match ask() {
+        Ok(r) if r["stale"] != true => r,
+        Ok(_) => return run(tool, args, cwd),
+        Err(e) => {
+            eprintln!("pawgrep daemon: {e}, searching without it");
+            return run(tool, args, cwd);
+        }
+    };
     match reply["ok"].as_str() {
         Some(t) => Ok(t.to_string()),
         None => Err(reply["error"].as_str().unwrap_or("bad reply from the pawgrep daemon").to_string()),

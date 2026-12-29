@@ -363,6 +363,9 @@ pub fn definition(root: &Path, symbol: &str, deadline: Instant) -> Result<String
     };
     let new = || (Vec::new(), Vec::new());
     let mut defs: Vec<Def> = if let Some(ix) = Index::covering(root) {
+        if name.len() < 2 || name.starts_with(|c: char| c.is_ascii_digit()) || name.len() > crate::text::MAX_WORD {
+            return Err("the index does not hold names this short or long. Pass a narrower root.".into());
+        }
         let (paths, total) = ix.files_with_symbol(name, 4000);
         if total > paths.len() {
             let _ = writeln!(

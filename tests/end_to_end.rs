@@ -108,6 +108,10 @@ fn refuses_broad_and_missing_roots() {
     assert!(!ok && out.contains("too broad"), "{out}");
     assert!(!e.run(&["-C", "/nonexistent-dir", "query"]).0);
     assert!(!e.run(&["index", "/"]).0);
+    // Not mount points themselves on most systems, but they hold mounts.
+    for dir in ["/dev", "/sys", "/run"] {
+        assert!(!e.run(&["-C", dir, "query"]).0, "{dir}");
+    }
 }
 
 #[test]
@@ -189,4 +193,25 @@ fn daemon_survives_bad_clients() {
             s.spawn(|| assert!(e.ok(&["resume", "playback"]).starts_with("src/player.rs")));
         }
     });
+}
+
+#[test]
+fn refresh_keeps_the_best_file_first() {
+    let e = Env::new();
+    let plain = "pub fn main() { let x = 1; }\n";
+    for i in 0..20_000 {
+        e.write(&format!("gen/{}/f{i}.rs", i / 500), plain);
+    }
+    let long = "z".repeat(70);
+    e.write("z.rs", &format!("{plain}// needle\nfn X() {{}}\nfn {long}() {{}}\n"));
+    e.ok(&["index"]);
+    let query = ["-n", "1", "pub", "fn", "main", "let", "needle"];
+    assert!(e.ok(&query).starts_with("z.rs:"));
+    for i in 0..1_600 {
+        e.write(&format!("more/f{i}.rs"), plain);
+    }
+    assert!(e.ok(&["index"]).starts_with("refreshed"));
+    assert!(e.ok(&query).starts_with("z.rs:"));
+    assert!(e.ok(&[&long]).starts_with("z.rs:4-4"));
+    assert!(e.run(&["def", "X"]).1.contains("narrower root"));
 }

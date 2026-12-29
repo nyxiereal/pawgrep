@@ -99,11 +99,13 @@ impl Segment {
         }
         let s = Self { map, h };
         let ordered = h[0] == MAGIC && h[ROOT] == HEADER as u64 && h[ROOT..=END].windows(2).all(|w| w[0] <= w[1]);
-        let sized = h[END] == s.map.len() as u64
+        // Only subtract section offsets once they are known to be in order.
+        let sized = ordered
+            && h[END] == s.map.len() as u64
             && h[FILES] < 1 << ID_BITS
             && h[METAS] - h[OFFSETS] >= (h[FILES] + 1) * 4
             && h[POSTINGS] - h[METAS] >= h[FILES] * 12;
-        (ordered && sized && s.section(ROOT) == root.as_os_str().as_encoded_bytes()).then_some(s)
+        (sized && s.section(ROOT) == root.as_os_str().as_encoded_bytes()).then_some(s)
     }
 
     fn section(&self, i: usize) -> &[u8] {
@@ -590,17 +592,16 @@ impl Index {
             let lists: Vec<_> = segments
                 .iter()
                 .zip(&ranges)
-                .map(|((s, _), &r)| {
-                    [(CONTENT, 1.0), (PATH, 1.2)].map(|(ns, w)| (clip(s.postings(hash(ns, &term.text)), r), w))
-                })
+                .map(|((s, _), &r)| [CONTENT, PATH].map(|ns| clip(s.postings(hash(ns, &term.text)), r)))
                 .collect();
-            df[t] = lists.iter().map(|l| l[0].0.len()).sum();
-            for ((list, scores), r) in lists.iter().zip(&mut scores).zip(&ranges) {
-                for (ids, w) in list {
-                    let d = ids.len() as f32;
-                    let idf = (1.0 + (total as f32 - d + 0.5).max(0.0) / (d + 0.5)).ln();
-                    for id in ids {
-                        scores[(id - r.0) as usize] += idf * w;
+            df[t] = lists.iter().map(|l| l[0].len()).sum();
+            // One weight per term across both segments, so a refresh cannot reorder unchanged files.
+            for (kind, weight) in [(0, 1.0), (1, 1.2)] {
+                let d = lists.iter().map(|l| l[kind].len()).sum::<usize>() as f32;
+                let idf = (1.0 + (total as f32 - d + 0.5).max(0.0) / (d + 0.5)).ln();
+                for ((list, scores), r) in lists.iter().zip(&mut scores).zip(&ranges) {
+                    for id in &list[kind] {
+                        scores[(id - r.0) as usize] += idf * weight;
                     }
                 }
             }

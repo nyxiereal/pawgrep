@@ -9,6 +9,7 @@ const STOP: &[&str] = &[
 
 /// Terms past this count add noise and scan time, not precision.
 pub const MAX_TERMS: usize = 32;
+pub const MAX_WORD: usize = 80;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Term {
@@ -82,7 +83,7 @@ pub fn each_term(b: &[u8], buf: &mut String, mut f: impl FnMut(&str, bool)) {
             i += 1;
         }
         // Long unbroken words are hashes and encoded data.
-        if i - start > 80 {
+        if i - start > MAX_WORD {
             continue;
         }
         let word = &b[start..i];
