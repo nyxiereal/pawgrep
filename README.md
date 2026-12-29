@@ -71,9 +71,9 @@ These compare pawgrep 0.1.0 with zvec-grep 0.3.1 (Potion Code embeddings, hybrid
 | Android tree | pawgrep | zvec-grep |
 |---|---:|---:|
 | Files indexed | 1,878,336 | 749,063 |
-| Written during a full build | 1.0 GB | 1,584 GB |
-| Peak RAM during a full build | 167 MB | not measured |
-| Index size | 0.49 GB | 106 GB |
+| Written during a full build | 1.02 GB | 1,584 GB |
+| Peak RAM during a full build | 165 MB | not measured |
+| Index size | 0.50 GB | 106 GB |
 
 For ranking, each query is the subject of a real commit, and a hit means that a file changed by that commit is in the top five.
 

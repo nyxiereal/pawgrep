@@ -19,7 +19,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-const MAGIC: u64 = u64::from_le_bytes(*b"PAWGREP3");
+const MAGIC: u64 = u64::from_le_bytes(*b"PAWGREP4");
 const SLOTS: usize = 14;
 const HEADER: usize = SLOTS * 8;
 const ID_BITS: u32 = 24;
@@ -43,6 +43,8 @@ fn hash(namespace: u8, term: &str) -> u64 {
 
 const CONTENT: u8 = 0;
 const PATH: u8 = 1;
+/// Words of the file name alone. Without them, a file named after its directory looks like all its neighbours.
+const NAME: u8 = 3;
 
 fn put(out: &mut Vec<u8>, mut v: u64) {
     while v >= 0x80 {
@@ -596,6 +598,8 @@ fn write_segment(root: &Path, dir: &Path, name: &str, parts: Vec<Listed>, tombs:
                 weight.store(path_weight(&path, false).to_bits(), Ordering::Relaxed);
                 terms.clear();
                 path_terms(&path, &mut scratch, |t| terms.push(hash(PATH, t)));
+                let name = &path[path.rfind('/').map_or(0, |i| i + 1)..];
+                path_terms(name, &mut scratch, |t| terms.push(hash(NAME, t)));
                 each_term(&buf, &mut scratch, |t, _| terms.push(hash(CONTENT, t)));
                 terms.sort_unstable();
                 terms.dedup();
@@ -747,6 +751,14 @@ pub struct Report {
 
 /// Build the index for `root`, or bring an existing one up to date.
 pub fn build(root: &Path, force: bool) -> io::Result<Report> {
+    match build_once(root, force) {
+        // The old index cannot be read, so there is nothing to refresh.
+        Err(e) if e.kind() == io::ErrorKind::InvalidData && !force => build_once(root, true),
+        result => result,
+    }
+}
+
+fn build_once(root: &Path, force: bool) -> io::Result<Report> {
     let dir = dir_for(root);
     fs::create_dir_all(&dir)?;
     let lock = File::create(dir.join("lock"))?;
@@ -821,7 +833,7 @@ pub fn build(root: &Path, force: bool) -> io::Result<Report> {
 /// Delete the index for `root`. False when there was none.
 pub fn drop_index(root: &Path) -> io::Result<bool> {
     let dir = dir_for(root);
-    if Segment::open(&dir.join("base.idx"), root).is_none() {
+    if !dir.join("base.idx").exists() {
         return Ok(false);
     }
     fs::remove_dir_all(dir)?;
@@ -974,12 +986,12 @@ impl Index {
                     } else {
                         postings(PATH)
                     };
-                    [live(content, tombs, r), live(path, tombs, r)]
+                    [live(content, tombs, r), live(path, tombs, r), live(postings(NAME), tombs, r)]
                 })
                 .collect();
             df[t] = lists.iter().map(|l| l[0].len()).sum();
             // One weight per term across both segments, so a refresh cannot reorder unchanged files.
-            for (kind, weight) in [(0, 1.0), (1, 1.2)] {
+            for (kind, weight) in [(0, 1.0), (1, 0.8), (2, 0.8)] {
                 let d = lists.iter().map(|l| l[kind].len()).sum::<usize>() as f32;
                 let idf = (1.0 + (total as f32 - d + 0.5).max(0.0) / (d + 0.5)).ln();
                 for ((list, scores), r) in lists.iter().zip(&mut scores).zip(&ranges) {

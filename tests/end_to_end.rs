@@ -236,7 +236,10 @@ fn index_agrees_with_a_live_scan() {
         e.write(&format!("scope/empty/quartz_{i}.rs"), "");
     }
     e.write("scope/quartz.rs", "fn real() {}\n");
-    let queries: [&[&str]; 8] = [
+    // Every filler path contains `gen`, and only one file is named after it.
+    e.write("scope/gen/500/gen.rs", "fn mango() {}\n");
+    let queries: [&[&str]; 9] = [
+        &["-n", "1", "gen"],
         &["bar"],
         &["def", "bar"],
         &["FooWriter"],
@@ -247,7 +250,7 @@ fn index_agrees_with_a_live_scan() {
         &["-n", "3", "filler"],
     ];
     let live: Vec<_> = queries.iter().map(|q| e.ok(q)).collect();
-    assert!(live[..7].iter().all(|l| !l.contains("no ")), "{live:?}");
+    assert!(live[..8].iter().all(|l| !l.contains("no ")), "{live:?}");
     let compare = |when: &str| {
         for (q, want) in queries.iter().zip(&live) {
             assert_eq!(&e.ok(q), want, "{when}: {q:?}");

@@ -103,6 +103,9 @@ const NOT_TYPES: &[&str] = &[
 const CONTINUES: &[&str] =
     &["where", "throws", "extends", "implements", "else", "catch", "finally", "noexcept", "const", "override", "with"];
 const MAX_BODY_LINES: usize = 80;
+/// Limits for generated files that repeat one name without end.
+const MAX_USES_PER_LINE: usize = 20;
+const MAX_DEFS_PER_FILE: usize = 1000;
 const MAX_BODY_BYTES: usize = 5000;
 const MAX_LINE: usize = 240;
 
@@ -460,12 +463,12 @@ fn opens_block(rest: &str) -> bool {
 
 /// True when the parameter list that follows is closed by `;`, as in a header or a `native` method.
 fn is_prototype(rest: &str) -> bool {
-    let rest = skip_generics(rest);
+    let rest = skip_generics(clip(rest, 4000));
     if !rest.starts_with('(') {
         return false;
     }
     let mut depth = 0;
-    for (i, c) in rest.char_indices().take(4000) {
+    for (i, c) in rest.char_indices() {
         match c {
             '(' => depth += 1,
             ')' => depth -= 1,
@@ -516,6 +519,7 @@ fn scan(path: &Path, rel: &str, buf: &[u8], symbol: &str, owner: Option<&str>, o
         base -= 10;
     }
     let imports = crate::search::import_lines(&lines);
+    let mut found = 0;
     let mut go_block = false;
     for (n, line) in lines.iter().enumerate() {
         // Go lists constants, variables and types without repeating the keyword.
@@ -527,6 +531,7 @@ fn scan(path: &Path, rel: &str, buf: &[u8], symbol: &str, owner: Option<&str>, o
             continue;
         }
         let best = find_words(line, symbol)
+            .take(MAX_USES_PER_LINE)
             .map(|at| {
                 let end = at + symbol.len();
                 let mut s = def_strength(line, at, end, fam);
@@ -562,6 +567,10 @@ fn scan(path: &Path, rel: &str, buf: &[u8], symbol: &str, owner: Option<&str>, o
         let by_file = owner.is_some_and(|o| o == stem);
         let score = base + 3 * i32::from(strength) + if owned { 20 } else { 0 } + if by_file { 10 } else { 0 };
         out.push(Def { path: path.to_path_buf(), line: n, score, owned: owned || by_file });
+        found += 1;
+        if found == MAX_DEFS_PER_FILE {
+            break;
+        }
     }
 }
 
