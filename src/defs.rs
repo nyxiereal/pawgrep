@@ -275,7 +275,13 @@ pub fn def_strength(line: &str, start: usize, end: usize, fam: Family) -> u8 {
         match fam {
             Family::TypeFirst => {
                 // `ready && check(x)` is an expression, and `void * alloc(x)` is not.
-                let expression = trimmed.starts_with("&&") || trimmed.contains(" && ") || trimmed.contains(" ? ");
+                let argument =
+                    after.trim_end().ends_with(',') && after.matches('(').count() == after.matches(')').count();
+                let expression = argument
+                    || trimmed.starts_with(|c: char| c.is_ascii_digit())
+                    || trimmed.starts_with("&&")
+                    || trimmed.contains(" && ")
+                    || trimmed.contains(" ? ");
                 let named = trimmed.trim_end().ends_with('~') || words(trimmed).next().is_some();
                 let typed = named
                     && !expression
@@ -747,7 +753,9 @@ fn signature(lines: &[&str], code: &[&str]) -> String {
     out
 }
 
-fn outline(out: &mut String, lines: &[&str], code: &[&str], start: usize, fam: Family) {
+fn outline(out: &mut String, lines: &[&str], code: &[&str], start: usize, fam: Family, shown: usize) {
+    let from = out.len();
+    let (max_lines, max_bytes) = (MAX_BODY_LINES / shown, MAX_BODY_BYTES / shown);
     let _ = writeln!(out, "{}", clip(lines[0].trim(), MAX_LINE));
     let base = indent(code[0]);
     let member = code.iter().skip(1).filter(|l| !l.trim().is_empty()).map(|l| indent(l)).filter(|&n| n > base).min();
@@ -778,14 +786,14 @@ fn outline(out: &mut String, lines: &[&str], code: &[&str], start: usize, fam: F
         entries.push((i, sig));
     }
     // A long list of fields can otherwise hide every method.
-    if entries.len() > MAX_BODY_LINES || entries.iter().map(|(_, s)| s.len() + 8).sum::<usize>() > MAX_BODY_BYTES {
+    if entries.len() > max_lines || entries.iter().map(|(_, s)| s.len() + 8).sum::<usize>() > max_bytes {
         // The parenthesis of a method comes before any type or value.
         let is_method =
             |s: &str| s.split([':', '=']).next().is_some_and(|head| head.contains('(') && !head.contains(" by "));
         entries.sort_by_key(|(_, s)| (!is_method(s), s.starts_with("private ")));
     }
     for (n, (i, sig)) in entries.iter().enumerate() {
-        if n == MAX_BODY_LINES || out.len() + sig.len() + 10 > MAX_BODY_BYTES {
+        if n == max_lines || out.len() - from + sig.len() + 10 > max_bytes {
             let _ = writeln!(out, "[{} more members]", entries.len() - n);
             break;
         }
@@ -853,13 +861,14 @@ pub fn definition(root: &Path, symbol: &str, deadline: Instant) -> Result<String
     let mut out = note;
     if ties > MAX_SHOWN {
         let _ = writeln!(out, "{ties} definitions of {name}. Ask for `Owner.{name}` or pass a narrower root:");
-        let mut sources: Vec<(&Path, Source)> = Vec::new();
+        // Ties are sorted by path, so one file at a time is enough, however large the files are.
+        let mut current: Option<(&Path, Source)> = None;
         for d in &defs[..ties.min(MAX_LISTED)] {
-            if sources.iter().all(|(p, _)| *p != d.path) {
-                let Some(s) = Source::read(&d.path, rel(&d.path)) else { continue };
-                sources.push((&d.path, s));
+            if current.as_ref().is_none_or(|(p, _)| *p != d.path) {
+                drop(current.take());
+                current = Source::read(&d.path, rel(&d.path)).map(|s| (d.path.as_path(), s));
             }
-            let Some((_, s)) = sources.iter().find(|(p, _)| *p == d.path) else { continue };
+            let Some((_, s)) = &current else { continue };
             s.list(&mut out, d.line);
         }
         if ties > MAX_LISTED {
@@ -916,7 +925,7 @@ impl Source {
         let code: Vec<&str> = self.masked.lines().collect();
         let Some(signature) = self.text.lines().nth(line).filter(|_| line < code.len()) else { return };
         let owner = ancestors(&code, line).find_map(|l| {
-            if code[l].trim_start().starts_with("impl") {
+            if ["impl ", "impl<"].iter().any(|k| code[l].trim_start().starts_with(k)) {
                 return Some(code[l].trim().trim_end_matches('{').trim_end());
             }
             first_defined(code[l], self.fam).filter(|d| d.2 == SCOPE).map(|(s, e, _)| &code[l][s..e])
@@ -948,7 +957,7 @@ impl Source {
         if (body.len() > max_lines || body.iter().map(|l| l.len() + 1).sum::<usize>() > max_bytes)
             && type_header(code[line], name, self.fam)
         {
-            outline(out, body, &code[line..=end], line, self.fam);
+            outline(out, body, &code[line..=end], line, self.fam, shown);
             return;
         }
         let from = out.len();
@@ -1071,6 +1080,8 @@ mod tests {
             ("a.c", "    ready && check(s)", "check"),
             ("a.c", "    x = a * check(s)", "check"),
             ("a.c", "    * check(s)", "check"),
+            ("a.c", "    4 * transform(x),", "transform"),
+            ("a.c", "    size * transform(x),", "transform"),
             ("a.ps1", "function Get-FreePort([int]$port) {", "Get"),
             ("a.py", "x = 1  # def parse(", "parse"),
             ("a.rs", "fn outline(out: &mut String, lines: &[&str]) {", "String"),
@@ -1151,7 +1162,7 @@ mod tests {
         let code =
             ["class Player:", "    def play(self):", "        def nested():", "            pass", "    enabled = True"];
         let mut out = String::new();
-        outline(&mut out, &code, &code, 10, Family::Indented);
+        outline(&mut out, &code, &code, 10, Family::Indented, 1);
         assert_eq!(out, "class Player:\n12: def play(self):\n15: enabled\n");
     }
 

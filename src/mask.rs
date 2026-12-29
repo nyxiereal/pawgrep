@@ -135,7 +135,9 @@ fn regex_starts(b: &[u8], i: usize) -> bool {
     let Some(&last) = before.last() else { return true };
     // In markup, a slash after a tag is text. After `=>` it is not.
     if last == b'>' && !before.ends_with(b"=>") {
-        return false;
+        let line = &before[memchr::memrchr(b'\n', before).map_or(0, |n| n + 1)..];
+        let tag = memchr::memrchr(b'<', line).and_then(|n| line.get(n + 1));
+        return !tag.is_some_and(|c| c.is_ascii_alphabetic() || matches!(c, b'/' | b'>'));
     }
     if b"(,=[!&|?:;{}+-*%~^<>".contains(&last) {
         // `</div>` and `<br/>` are markup.
@@ -309,6 +311,7 @@ mod tests {
         check("a.ts", "x = /[`/{]+/g; {", "x = /      /g; {");
         check("a.ts", "s.replace(/[\",]/, a) {", "s.replace(/    /, a) {");
         check("a.ts", "a / b / c; {", "a / b / c; {");
+        check("a.ts", "o > /[}]/.exec(t) {", "o > /   /.exec(t) {");
         check("a.ts", "`${s.replace(/\"/g, 1)}` {", "`                     ` {");
         check("a.tsx", "<b>{x}</b><br/> `a`", "<b>{x}</b><br/> ` `");
         check("a.tsx", "<b>{x}</b> / <a href=\"/d\">", "<b>{x}</b> / <a href=\"  \">");

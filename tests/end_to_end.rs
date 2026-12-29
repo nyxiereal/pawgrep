@@ -471,3 +471,24 @@ fn places_contain_their_match() {
     assert!(e.ok(&["decode", "frame"]).starts_with("b.c:1-31 "), "{}", e.ok(&["decode", "frame"]));
     assert!(e.ok(&["zebra", "crossing"]).starts_with("c.rs:1-5 answer\n  1: "), "{}", e.ok(&["zebra", "crossing"]));
 }
+
+#[test]
+fn tied_types_share_the_output() {
+    let e = Env::new();
+    for i in 0..3 {
+        let methods: String = (0..80).map(|n| format!("  void method{n}() {{\n    a();\n  }}\n")).collect();
+        e.write(&format!("p{i}/A{i}.java"), &format!("class Client {{\n{methods}}}\n"));
+    }
+    let out = e.ok(&["def", "Client"]);
+    assert!(
+        (0..3).all(|i| out.split(&format!("p{i}/A{i}.java")).nth(1).is_some_and(|s| s.contains("void method5()"))),
+        "{out}"
+    );
+    for i in 0..4 {
+        e.write(
+            &format!("q/T{i}.java"),
+            &format!("  class T{i} implements Runnable {{\n    public void run() {{}}\n  }}\n"),
+        );
+    }
+    assert!(e.ok(&["def", "run"]).contains("[T2] public void run()"));
+}
