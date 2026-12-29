@@ -59,6 +59,9 @@ fn index_command(args: &[String]) -> Result<(), String> {
         println!("{}", if had { "index deleted" } else { "no index for this directory" });
         return Ok(());
     }
+    // File names and words from private code should not be readable by other users.
+    // SAFETY: umask has no preconditions.
+    unsafe { libc::umask(0o077) };
     let (r, secs) = index::timed(&root, full).map_err(|e| e.to_string())?;
     let mb = |b: u64| b as f64 / 1e6;
     let kind = if r.full { "built" } else { "refreshed" };

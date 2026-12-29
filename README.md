@@ -59,7 +59,8 @@ A live scan stops after ten seconds. For trees such as AOSP, build a small index
 
 ```sh
 pawgrep index ~/android          # build, or refresh what changed
-pawgrep index --drop ~/android
+pawgrep index --full ~/android   # rebuild from nothing
+pawgrep index --drop ~/android   # delete
 ```
 
 The index lives in `~/.local/share/pawgrep` and records which files contain which words, and which names each file defines. pawgrep still reads the files themselves to rank and print results, so it never shows old text, but files added since the last refresh are missing. Trees under 20,000 files are always scanned live, even when an index exists.

@@ -449,7 +449,11 @@ fn passage(m: &Matcher, idf: &[f32], text: &str, rel: &str) -> Place {
         }
     }
     let label = enclosing(&code, at, fam);
-    let shown = if label == Some(at) { Vec::new() } else { vec![(at + 1, clip(original(at).trim(), 110).to_string())] };
+    let shown = if label == Some(at) {
+        Vec::new()
+    } else {
+        vec![(at + 1, clip(original(at).trim(), 110).trim_end().to_string())]
+    };
     Place {
         start: first + 1,
         end: last + 1,
