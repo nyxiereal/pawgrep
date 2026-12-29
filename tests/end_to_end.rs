@@ -340,3 +340,20 @@ fn relay_answers_malformed_messages() {
     assert_eq!((&out[0]["error"]["code"], &out[1]["error"]["code"]), (&json!(-32700), &json!(-32600)));
     assert_eq!(out[2]["result"]["protocolVersion"], "2025-06-18");
 }
+
+#[test]
+fn definition_keeps_a_docstring_body() {
+    let e = Env::new();
+    e.write("a.py", "def f():\n    \"\"\"One.\n\n    Two.\n    \"\"\"\n\n# next part\ndef g():\n    pass\n");
+    assert!(e.ok(&["def", "f"]).starts_with("a.py:1-5\n"));
+}
+
+#[test]
+fn odd_generics_do_not_stall_definition() {
+    let e = Env::new();
+    e.write("src/odd.rs", &"fn Foo<".repeat(125_000));
+    e.write("src/odd2.rs", &"fn Foo<\n".repeat(100_000));
+    let t = Instant::now();
+    e.ok(&["def", "Foo"]);
+    assert!(t.elapsed() < Duration::from_secs(8), "{:?}", t.elapsed());
+}

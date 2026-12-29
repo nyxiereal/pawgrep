@@ -127,7 +127,8 @@ fn skip_generics(s: &str) -> &str {
         return t;
     }
     let mut depth = 0;
-    for (i, c) in t.char_indices() {
+    // Real parameter lists are short. The limit keeps a file full of `<` from being scanned once per occurrence.
+    for (i, c) in t.char_indices().take(1000) {
         match c {
             '<' => depth += 1,
             '>' if !t[..i].ends_with(['-', '=']) => {
@@ -368,7 +369,12 @@ pub fn body_end(lines: &[&str], start: usize, fam: Family) -> usize {
         let next = lines.get(n + 1).map_or("", |l| l.trim_start());
         let carries_on = |rest: &str| {
             rest.starts_with(['{', '.', '=', '?', ',', '|', '&', '[', ')', '>', ':'])
-                || words(rest).next().is_some_and(|w| CONTINUES.contains(&w) && rest.starts_with(w))
+                || words(rest).next().is_some_and(|w| {
+                    // After a C++ signature these qualify it. Elsewhere they start the next declaration.
+                    let qualifier = !matches!(w, "const" | "override" | "noexcept")
+                        || fam == Family::TypeFirst && line.trim_end().ends_with(')');
+                    CONTINUES.contains(&w) && rest.starts_with(w) && qualifier
+                })
         };
         for (i, &c) in line.as_bytes().iter().enumerate() {
             match c {
@@ -582,7 +588,14 @@ pub fn definition(root: &Path, symbol: &str, deadline: Instant) -> Result<String
     if best.line >= code.len() || code.len() != lines.len() {
         return Err(changed());
     }
-    let end = body_end(&code, best.line, family(&rel(&best.path)));
+    let fam = family(&rel(&best.path));
+    let mut end = body_end(&code, best.line, fam);
+    if fam == Family::Indented {
+        // A body can end in a docstring, whose lines are blank in the masked copy.
+        let blank = (end + 1..code.len()).take_while(|&l| code[l].trim().is_empty());
+        let text = |l: &usize| !lines[*l].trim().is_empty() && !lines[*l].trim_start().starts_with('#');
+        end = blank.filter(text).last().unwrap_or(end);
+    }
     let mut out = format!("{note}{}:{}-{}\n", rel(&best.path), best.line + 1, end + 1);
     for (shown, line) in lines[best.line..=end].iter().enumerate() {
         if shown == MAX_BODY_LINES || out.len() > MAX_BODY_BYTES {
@@ -707,6 +720,9 @@ mod tests {
             ("a.rb", "def a\n  1\nend\ndef b", 2),
             ("a.c", "int a(int x,\n      int y)\n{\n  return 1; /* } */\n}\nint b;", 4),
             ("a.kt", "val a = 1\nval b = 2", 0),
+            ("a.kt", "const val A = 1\nconst val B = 2\nconst val C = 3", 0),
+            ("a.kt", "abstract fun a(): Int\noverride fun b() = 1", 0),
+            ("a.cc", "int A::size()\n    const\n{\n  return 1;\n}\nint x;", 4),
             (
                 "a.kt",
                 "fun a(k: String) =\n    b\n        .find {\n            it\n        }.takeIf { it > 0 }\n        ?.let { c }\n\nfun d() {}",

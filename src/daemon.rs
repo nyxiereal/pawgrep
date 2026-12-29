@@ -216,7 +216,7 @@ pub fn call(tool: &str, args: &Value, cwd: &Path) -> Result<String, String> {
         Ok(serde_json::from_str(&line)?)
     };
     // An outdated daemon finishes its searches and exits, and then systemd starts the new one.
-    let patience = Instant::now() + TIME_LIMIT + Duration::from_secs(2);
+    let patience = Instant::now() + 6 * TIME_LIMIT;
     while let Ok(reply) = ask() {
         if reply["stale"] != true {
             return match reply["ok"].as_str() {
@@ -224,8 +224,9 @@ pub fn call(tool: &str, args: &Value, cwd: &Path) -> Result<String, String> {
                 None => Err(reply["error"].as_str().unwrap_or("bad reply from the pawgrep daemon").to_string()),
             };
         }
+        // Searching here instead would run outside the daemon's limits.
         if Instant::now() > patience {
-            break;
+            return Err("the pawgrep daemon is busy restarting after an upgrade, try again".into());
         }
         std::thread::sleep(Duration::from_millis(20));
     }
