@@ -1,5 +1,13 @@
 //! Splitting source text into search terms. The live scan and the index share these rules.
 
+/// Validate ordinary source with the UTF-8 fast path. Keep lossy replacement for malformed files.
+pub fn source(bytes: &[u8]) -> std::borrow::Cow<'_, str> {
+    match std::str::from_utf8(bytes) {
+        Ok(s) => std::borrow::Cow::Borrowed(s),
+        Err(_) => String::from_utf8_lossy(bytes),
+    }
+}
+
 const STOP: &[&str] = &[
     "a", "about", "all", "an", "and", "any", "are", "as", "at", "be", "by", "can", "do", "does", "for", "from", "get",
     "has", "have", "how", "in", "into", "is", "it", "its", "no", "not", "of", "on", "or", "that", "the", "their",

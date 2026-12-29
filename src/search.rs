@@ -5,6 +5,7 @@ use crate::index::Index;
 use crate::mask::{family, mask};
 use crate::text::{MAX_TERMS, MAX_WORD, Term, each_term, is_word, part_end, part_starts, query_terms, stem};
 use aho_corasick::{AhoCorasick, AhoCorasickKind, MatchKind};
+use memchr::memmem::Finder;
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -23,6 +24,7 @@ pub const MAX_LIMIT: usize = 20;
 pub struct Matcher {
     terms: Vec<Term>,
     ac: AhoCorasick,
+    finders: Vec<Finder<'static>>,
 }
 
 impl Matcher {
@@ -33,29 +35,70 @@ impl Matcher {
             .kind(Some(AhoCorasickKind::DFA))
             .build(terms.iter().map(|t| &t.text))
             .map_err(|e| e.to_string())?;
-        Ok(Self { terms, ac })
+        // Bound the number of passes over each block for long queries.
+        let finders = if terms.len() <= 12 {
+            terms.iter().map(|t| Finder::new(&t.text).into_owned()).collect()
+        } else {
+            Vec::new()
+        };
+        Ok(Self { terms, ac, finders })
     }
 
     /// Call `f(offset, term)` for every term in `b`, by the same rules as `each_term`.
     fn each(&self, b: &[u8], mut f: impl FnMut(usize, usize)) {
         for m in self.ac.find_overlapping_iter(b) {
             let (s, t) = (m.start(), m.pattern().as_usize());
-            let term = &self.terms[t];
-            let hit = if term.compound {
-                (s == 0 || !is_word(b[s - 1])) && b.get(m.end()).is_none_or(|&c| !is_word(c))
-            } else {
-                part_starts(b, s) && {
-                    let part = &b[s..part_end(b, s)];
-                    let mut low = [0u8; MAX_WORD];
-                    part.len() <= MAX_WORD && {
-                        low[..part.len()].copy_from_slice(part);
-                        low[..part.len()].make_ascii_lowercase();
-                        std::str::from_utf8(&low[..part.len()]).is_ok_and(|p| stem(p) == term.text)
-                    }
-                }
-            };
-            if hit {
+            if self.matches(b, s, t) {
                 f(s, t);
+            }
+        }
+    }
+
+    fn matches(&self, b: &[u8], s: usize, t: usize) -> bool {
+        let term = &self.terms[t];
+        if term.compound {
+            return (s == 0 || !is_word(b[s - 1])) && b.get(s + term.text.len()).is_none_or(|&c| !is_word(c));
+        }
+        if !part_starts(b, s) {
+            return false;
+        }
+        let part = &b[s..part_end(b, s)];
+        if part.len() > MAX_WORD {
+            return false;
+        }
+        let mut low = [0u8; MAX_WORD];
+        let word = &mut low[..part.len()];
+        word.copy_from_slice(part);
+        word.make_ascii_lowercase();
+        std::str::from_utf8(word).is_ok_and(|p| stem(p) == term.text)
+    }
+
+    // Counting needs every overlap, but unlike passage scoring it does not depend on match order.
+    fn occurrences(&self, b: &[u8], mut f: impl FnMut(usize)) {
+        if self.finders.is_empty() || b.len() < 256 {
+            return self.each(b, |_, t| f(t));
+        }
+        const BLOCK: usize = 8192;
+        // Look ahead far enough for the longest term. Only the block containing its start counts it.
+        let mut folded = [0; BLOCK + MAX_WORD - 1];
+        for start in (0..b.len()).step_by(BLOCK) {
+            let len = (b.len() - start).min(folded.len());
+            let chunk = &mut folded[..len];
+            for (dst, src) in chunk.iter_mut().zip(&b[start..start + len]) {
+                *dst = src.to_ascii_lowercase();
+            }
+            for (t, finder) in self.finders.iter().enumerate() {
+                let mut from = 0;
+                while let Some(offset) = finder.find(&chunk[from..]) {
+                    let at = from + offset;
+                    if at >= BLOCK {
+                        break;
+                    }
+                    if self.matches(b, start + at, t) {
+                        f(t);
+                    }
+                    from = at + 1;
+                }
             }
         }
     }
@@ -100,15 +143,15 @@ struct Hit {
 fn count(m: &Matcher, root: &Path, path: &Path, buf: &[u8]) -> Option<Hit> {
     let mut tf = [0u16; MAX_TERMS];
     let mut any = false;
-    m.each(buf, |_, t| {
+    m.occurrences(buf, |t| {
         tf[t] = tf[t].saturating_add(1);
         any = true;
     });
-    let rel = path.strip_prefix(root).unwrap_or(path).to_string_lossy().into_owned();
+    let rel = path.strip_prefix(root).unwrap_or(path).to_string_lossy();
     if !any {
         m.each(rel.as_bytes(), |_, _| any = true);
     }
-    any.then(|| Hit { path: path.to_path_buf(), rel, len: buf.len(), tf })
+    any.then(|| Hit { path: path.to_path_buf(), rel: rel.into_owned(), len: buf.len(), tf })
 }
 
 /// Run `visit` over `paths` on several threads. The flag is true when the deadline cut it short.
@@ -238,20 +281,44 @@ pub fn search(root: &Path, query: &str, limit: usize, deadline: Instant) -> Resu
     ranked.truncate(CANDIDATES);
     let top = ranked.first().map_or(1.0, |r| r.0).max(f32::MIN_POSITIVE);
 
-    let mut buf = Vec::new();
-    let mut places = Vec::with_capacity(ranked.len());
-    for (score, h) in ranked {
-        if !read_text(&h.path, &mut buf) {
-            continue;
-        }
-        let mut p = passage(&m, &idf, &String::from_utf8_lossy(&buf), &h.rel);
-        p.score = score / top + p.score / all_idf * path_weight(&h.rel, wants_tests);
-        p.rel.clone_from(&h.rel);
-        places.push(p);
-    }
+    let mut places = passages(&ranked, &m, &idf, top, all_idf, wants_tests);
     places.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.rel.cmp(&b.rel)));
     places.truncate(limit.clamp(1, MAX_LIMIT));
     Ok(Found { places, note })
+}
+
+/// Score the leading files independently. Keep their order for tied results.
+fn passages(ranked: &[(f32, &Hit)], m: &Matcher, idf: &[f32], top: f32, all_idf: f32, wants_tests: bool) -> Vec<Place> {
+    let next = AtomicUsize::new(0);
+    let work = || {
+        let mut buf = Vec::new();
+        let mut places = Vec::new();
+        loop {
+            let i = next.fetch_add(1, Ordering::Relaxed);
+            let Some(&(score, h)) = ranked.get(i) else { break };
+            if !read_text(&h.path, &mut buf) {
+                continue;
+            }
+            let mut p = passage(m, idf, &crate::text::source(&buf), &h.rel);
+            p.score = score / top + p.score / all_idf * path_weight(&h.rel, wants_tests);
+            p.rel.clone_from(&h.rel);
+            places.push((i, p));
+        }
+        places
+    };
+    let bytes = ranked.iter().map(|(_, h)| h.len).sum::<usize>();
+    // A dense file needs one slice per line. Limit peak memory and avoid starting workers for small lists.
+    let threads = files::threads().min(6).min(bytes / 128_000 + 1).min(ranked.len());
+    let mut places = std::thread::scope(|s| {
+        let workers: Vec<_> = (1..threads).map(|_| s.spawn(work)).collect();
+        let mut places = work();
+        for worker in workers {
+            places.extend(worker.join().unwrap());
+        }
+        places
+    });
+    places.sort_unstable_by_key(|p| p.0);
+    places.into_iter().map(|(_, p)| p).collect()
 }
 
 /// Marks import lines, including lists that span lines. Imports repeat names and say nothing about where work happens.
@@ -275,18 +342,21 @@ pub fn import_lines(code: &[&str]) -> Vec<bool> {
 
 /// The window of lines that covers the most query weight.
 fn passage(m: &Matcher, idf: &[f32], text: &str, rel: &str) -> Place {
-    let lines: Vec<&str> = text.lines().collect();
     let (fam, masked) = (family(rel), mask(text, rel));
-    let code: Vec<&str> = masked.lines().collect();
+    let mut code = Vec::with_capacity(memchr::memchr_iter(b'\n', masked.as_bytes()).count() + 1);
+    code.extend(masked.lines());
     let imports = import_lines(&code);
-    let mut starts = Vec::with_capacity(lines.len());
-    let base = text.as_ptr() as usize;
-    starts.extend(lines.iter().map(|l| l.as_ptr() as usize - base));
+    let base = masked.as_ptr() as usize;
+    // Masking preserves byte offsets, including newlines.
+    let original = |i: usize| {
+        let start = code[i].as_ptr() as usize - base;
+        text[start..].lines().next().unwrap_or_default()
+    };
     // Each term counts once per line. Import lines only count when nothing else matches.
     let (mut hits, mut imported) = (Vec::<(usize, usize)>::new(), Vec::new());
     let (mut at_line, mut seen) = (usize::MAX, 0u32);
     m.each(text.as_bytes(), |at, t| {
-        let line = starts.partition_point(|&s| s <= at).saturating_sub(1);
+        let line = code.partition_point(|l| l.as_ptr() as usize <= base + at) - 1;
         if line != at_line {
             (at_line, seen) = (line, 0);
         }
@@ -351,7 +421,7 @@ fn passage(m: &Matcher, idf: &[f32], text: &str, rel: &str) -> Place {
     let empty = Place {
         rel: String::new(),
         start: 1,
-        end: lines.len().clamp(1, WINDOW),
+        end: code.len().clamp(1, WINDOW),
         label: None,
         lines: Vec::new(),
         score: 0.0,
@@ -371,7 +441,7 @@ fn passage(m: &Matcher, idf: &[f32], text: &str, rel: &str) -> Place {
         }
     }
     let label = enclosing(&code, at, fam);
-    let shown = if label == Some(at) { Vec::new() } else { vec![(at + 1, clip(lines[at].trim(), 110).to_string())] };
+    let shown = if label == Some(at) { Vec::new() } else { vec![(at + 1, clip(original(at).trim(), 110).to_string())] };
     Place {
         start: first + 1,
         end: last + 1,
@@ -381,7 +451,7 @@ fn passage(m: &Matcher, idf: &[f32], text: &str, rel: &str) -> Place {
             {
                 return code[l][s..e].to_string();
             }
-            clip(lines[l].trim(), 110).trim_end_matches('{').trim_end().to_string()
+            clip(original(l).trim(), 110).trim_end_matches('{').trim_end().to_string()
         }),
         lines: shown,
         score: 0.5 * best + 0.6 * peak + 0.4 * definition_score,
@@ -436,5 +506,34 @@ mod tests {
         let p = rank("fn handle(input: String) {\n    parse();\n    parse_message();\n}");
         assert_eq!(p.label.as_deref(), Some("handle"));
         assert_eq!(p.lines, [(3, "parse_message();".to_string())]);
+    }
+
+    #[test]
+    fn block_counts_agree_with_overlapping_matches() {
+        let query = format!("HTTPServer resolve żółw fooFoo {}", "x".repeat(MAX_WORD));
+        let m = Matcher::new(query_terms(&query)).unwrap();
+        assert!(!m.finders.is_empty());
+        for offset in 0..=MAX_WORD {
+            let mut input = vec![b' '; 8192 - offset];
+            input.extend_from_slice(
+                format!("{} HTTPServer resolving Żółw żółw fooFoo foofoo", "X".repeat(MAX_WORD)).as_bytes(),
+            );
+            input.resize(16_383, b' ');
+            input.extend_from_slice(b"resolvers FooFoo foo_foo\xff");
+            let mut expected = [0; MAX_TERMS];
+            let mut actual = [0; MAX_TERMS];
+            m.each(&input, |_, t| expected[t] += 1);
+            m.occurrences(&input, |t| actual[t] += 1);
+            assert_eq!(actual, expected, "offset {offset}");
+        }
+    }
+
+    #[test]
+    fn passage_shows_original_lines_after_masking() {
+        let m = Matcher::new(query_terms("target")).unwrap();
+        let text = "// żółw\r\nfn show() {\r\n    emit(\"target\"); // comment\r\n}\r\n";
+        let p = passage(&m, &[1.0], text, "x.rs");
+        assert_eq!(p.label.as_deref(), Some("show"));
+        assert_eq!(p.lines, [(3, "emit(\"target\"); // comment".to_string())]);
     }
 }

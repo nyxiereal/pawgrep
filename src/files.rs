@@ -105,7 +105,7 @@ fn wanted(e: &DirEntry, mounts: &[PathBuf]) -> bool {
         return false;
     }
     match name.rsplit_once('.') {
-        Some((_, ext)) => !SKIP_EXTS.contains(&&*ext.to_ascii_lowercase()),
+        Some((_, ext)) => !SKIP_EXTS.iter().any(|e| ext.eq_ignore_ascii_case(e)),
         None => true,
     }
 }
@@ -168,19 +168,14 @@ pub fn read_text(path: &Path, buf: &mut Vec<u8>) -> bool {
         use std::os::unix::fs::OpenOptionsExt;
         File::options().read(true).custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW).open(path)
     };
-    let Ok(mut f) = open() else { return false };
+    let Ok(f) = open() else { return false };
     let Ok(meta) = f.metadata() else { return false };
     if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_FILE {
         return false;
     }
     buf.reserve(meta.len() as usize + 1);
-    let mut head = [0u8; 4096];
-    let Ok(n) = f.read(&mut head) else { return false };
-    if head[..n].contains(&0) {
-        return false;
-    }
-    buf.extend_from_slice(&head[..n]);
-    if f.take(MAX_FILE).read_to_end(buf).is_err() || buf.contains(&0) {
+    if f.take(MAX_FILE + 1).read_to_end(buf).is_err() || buf.len() as u64 > MAX_FILE || memchr::memchr(0, buf).is_some()
+    {
         return false;
     }
     buf.len() < 20_000 || buf.len() / (memchr::memchr_iter(b'\n', buf).count() + 1) < 400

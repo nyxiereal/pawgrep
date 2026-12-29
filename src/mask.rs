@@ -50,10 +50,16 @@ pub fn mask(text: &str, path: &str) -> String {
         "py" | "pyi" | "kt" | "kts" | "java" | "scala" | "swift" | "groovy" | "dart" | "ex" | "exs" | "jl"
     );
     let templates = matches!(ext, "kt" | "kts" | "dart" | "groovy");
+    let slash_quotes = slashes && !hash && !matches!(fam, Family::Script | Family::Go);
     let b = text.as_bytes();
     let mut out = b.to_vec();
     let mut i = 0;
     while i < b.len() {
+        // Most source bytes cannot start a string or comment.
+        if slash_quotes {
+            let Some(skip) = memchr::memchr3(b'/', b'"', b'\'', &b[i..]) else { break };
+            i += skip;
+        }
         let c = b[i];
         let next = b.get(i + 1).copied().unwrap_or(0);
         let quote = c == b'"' || c == b'\'' && single;
@@ -113,7 +119,7 @@ pub fn mask(text: &str, path: &str) -> String {
 }
 
 fn line_end(b: &[u8], i: usize) -> usize {
-    b[i..].iter().position(|&c| c == b'\n').map_or(b.len(), |n| i + n)
+    memchr::memchr(b'\n', &b[i..]).map_or(b.len(), |n| i + n)
 }
 
 fn find(b: &[u8], from: usize, what: &[u8]) -> Option<usize> {

@@ -492,12 +492,14 @@ struct Def {
 }
 
 fn scan(path: &Path, rel: &str, buf: &[u8], symbol: &str, owner: Option<&str>, out: &mut Vec<Def>) {
-    let text = &*String::from_utf8_lossy(buf);
-    if !text.contains(symbol) {
+    // Lossy conversion can introduce a replacement character, but no other symbol bytes.
+    let finder = memchr::memmem::Finder::new(symbol);
+    if !symbol.contains('\u{fffd}') && finder.find(buf).is_none() {
         return;
     }
+    let text = crate::text::source(buf);
     let fam = family(rel);
-    let masked = mask(text, rel);
+    let masked = mask(&text, rel);
     let lines: Vec<&str> = masked.lines().collect();
     let stem = path.file_stem().unwrap_or_default().to_string_lossy();
     let mut base = 0;
@@ -518,7 +520,7 @@ fn scan(path: &Path, rel: &str, buf: &[u8], symbol: &str, owner: Option<&str>, o
         if fam == Family::Go && !line.is_empty() && !indented {
             go_block = ["const (", "var (", "type ("].iter().any(|k| line.starts_with(k));
         }
-        if line.len() > 2000 || imports[n] {
+        if line.len() > 2000 || imports[n] || finder.find(line.as_bytes()).is_none() {
             continue;
         }
         let best = find_words(line, symbol)
