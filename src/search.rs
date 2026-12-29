@@ -26,6 +26,7 @@ pub const MAX_LIMIT: usize = 20;
 pub struct Matcher {
     terms: Vec<Term>,
     ac: AhoCorasick,
+    letters_only: bool,
     finders: Vec<Finder<'static>>,
 }
 
@@ -43,7 +44,8 @@ impl Matcher {
         } else {
             Vec::new()
         };
-        Ok(Self { terms, ac, finders })
+        let letters_only = terms.iter().all(|t| t.text.bytes().all(|b| b.is_ascii_lowercase()));
+        Ok(Self { terms, ac, finders, letters_only })
     }
 
     /// Call `f(offset, term)` for every term in `b`, by the same rules as `each_term`.
@@ -87,7 +89,8 @@ impl Matcher {
             let len = (b.len() - start).min(folded.len());
             let chunk = &mut folded[..len];
             for (dst, src) in chunk.iter_mut().zip(&b[start..start + len]) {
-                *dst = src.to_ascii_lowercase();
+                // Only ASCII letters can turn into lowercase letters when bit 5 is set.
+                *dst = if self.letters_only { src | 0x20 } else { src.to_ascii_lowercase() };
             }
             for (t, finder) in self.finders.iter().enumerate() {
                 let mut from = 0;
