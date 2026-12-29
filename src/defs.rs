@@ -523,6 +523,102 @@ fn scan(path: &Path, rel: &str, buf: &[u8], symbol: &str, owner: Option<&str>, o
     }
 }
 
+fn type_header(line: &str, name: &str, fam: Family) -> bool {
+    const TYPES: &[&str] = &[
+        "class",
+        "struct",
+        "enum",
+        "trait",
+        "interface",
+        "object",
+        "type",
+        "record",
+        "union",
+        "protocol",
+        "extension",
+        "message",
+        "service",
+        "actor",
+    ];
+    let Some((s, e, SCOPE)) = first_defined(line, fam) else { return false };
+    &line[s..e] == name && last_word(&line[..s], |w| KEYWORDS.contains(&w)).is_some_and(|(_, w)| TYPES.contains(&w))
+}
+
+/// Keep multiline parameters, but stop before a body or initializer.
+fn signature(lines: &[&str], code: &[&str]) -> String {
+    let mut out = String::new();
+    let mut depth = 0usize;
+    for (&line, &masked) in lines.iter().zip(code) {
+        let mut end = masked.trim_end().len();
+        for (i, c) in masked.bytes().enumerate() {
+            match c {
+                b'(' | b'[' => depth += 1,
+                b')' | b']' => depth = depth.saturating_sub(1),
+                b'{' | b'=' | b';' if depth == 0 => {
+                    end = i;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let part = line[..end].trim();
+        if !part.is_empty() {
+            if !out.is_empty() && !out.ends_with('(') && !part.starts_with(')') {
+                out.push(' ');
+            }
+            let clipped = clip(part, MAX_LINE.saturating_sub(out.len()));
+            out.push_str(clipped);
+            if clipped.len() < part.len() {
+                out.push_str("...");
+                break;
+            }
+        }
+        if depth == 0 || out.len() >= MAX_LINE {
+            break;
+        }
+    }
+    out
+}
+
+fn outline(out: &mut String, lines: &[&str], code: &[&str], start: usize, fam: Family) {
+    let _ = writeln!(out, "{}", clip(lines[0].trim(), MAX_LINE));
+    let base = indent(code[0]);
+    let member = code.iter().skip(1).filter(|l| !l.trim().is_empty()).map(|l| indent(l)).filter(|&n| n > base).min();
+    let mut depth = 0usize;
+    let mut entries = Vec::new();
+    for (i, line) in code.iter().enumerate() {
+        let direct = if fam == Family::Indented {
+            depth == 0 && Some(indent(line)) == member
+        } else {
+            depth == 1 && (indent(line) <= base || Some(indent(line)) == member)
+        };
+        for c in line.bytes() {
+            match c {
+                b'(' | b'[' | b'{' => depth += 1,
+                b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+        }
+        let t = line.trim();
+        if !direct || !t.starts_with(is_ident) || matches!(t, "public:" | "private:" | "protected:" | "end") {
+            continue;
+        }
+        let sig = signature(&lines[i..], &code[i..]);
+        entries.push((i, sig));
+    }
+    // A long list of fields can otherwise hide every method.
+    if entries.len() > MAX_BODY_LINES || entries.iter().map(|(_, s)| s.len() + 8).sum::<usize>() > MAX_BODY_BYTES {
+        entries.sort_by_key(|(_, s)| (!s.contains('('), s.starts_with("private ")));
+    }
+    for (n, (i, sig)) in entries.iter().enumerate() {
+        if n == MAX_BODY_LINES || out.len() + sig.len() + 10 > MAX_BODY_BYTES {
+            let _ = writeln!(out, "[{} more members]", entries.len() - n);
+            break;
+        }
+        let _ = writeln!(out, "{}: {sig}", start + i + 1);
+    }
+}
+
 /// The source of `symbol`, plus where any other definitions of it are.
 pub fn definition(root: &Path, symbol: &str, deadline: Instant) -> Result<String, String> {
     let clean = symbol.trim().trim_end_matches("()");
@@ -576,21 +672,30 @@ pub fn definition(root: &Path, symbol: &str, deadline: Instant) -> Result<String
         return Err(changed());
     }
     let text = String::from_utf8_lossy(&buf);
-    let masked = mask(&text, &rel(&best.path));
+    let path = rel(&best.path);
+    let masked = mask(&text, &path);
     let lines: Vec<&str> = text.lines().collect();
     let code: Vec<&str> = masked.lines().collect();
     if best.line >= code.len() || code.len() != lines.len() {
         return Err(changed());
     }
-    let end = body_end(&code, best.line, family(&rel(&best.path)));
-    let mut out = format!("{note}{}:{}-{}\n", rel(&best.path), best.line + 1, end + 1);
-    for (shown, line) in lines[best.line..=end].iter().enumerate() {
-        if shown == MAX_BODY_LINES || out.len() > MAX_BODY_BYTES {
-            let _ = writeln!(out, "[{} more lines]", end + 1 - best.line - shown);
-            break;
+    let fam = family(&path);
+    let end = body_end(&code, best.line, fam);
+    let mut out = format!("{note}{path}:{}-{}\n", best.line + 1, end + 1);
+    let body = &lines[best.line..=end];
+    if (body.len() > MAX_BODY_LINES || body.iter().map(|l| l.len() + 1).sum::<usize>() > MAX_BODY_BYTES)
+        && type_header(code[best.line], name, fam)
+    {
+        outline(&mut out, body, &code[best.line..=end], best.line, fam);
+    } else {
+        for (shown, line) in body.iter().enumerate() {
+            if shown == MAX_BODY_LINES || out.len() > MAX_BODY_BYTES {
+                let _ = writeln!(out, "[{} more lines]", end + 1 - best.line - shown);
+                break;
+            }
+            out.push_str(clip(line, MAX_LINE));
+            out.push('\n');
         }
-        out.push_str(clip(line, MAX_LINE));
-        out.push('\n');
     }
     // Prototypes and mentions in documents are noise once the real definition is shown.
     let others: Vec<&Def> = defs.iter().skip(1).filter(|d| d.score >= best.score - 9).collect();
@@ -721,6 +826,32 @@ mod tests {
             let m = mask(text, path);
             assert_eq!(body_end(&m.lines().collect::<Vec<_>>(), 0, family(path)), want, "{text}");
         }
+    }
+
+    #[test]
+    fn large_type_shows_direct_members_past_the_body_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let padding = "        work()\n".repeat(90);
+        let source = format!(
+            "\nclass Reader {{\n    val ready = true\n    fun start() {{\n{padding}    }}\n    fun stop(\n        why: String = \"}}\"\n    ): Boolean = true\n}}\n"
+        );
+        std::fs::write(dir.path().join("Reader.kt"), source).unwrap();
+        let out = definition(dir.path(), "Reader", Instant::now() + std::time::Duration::from_secs(5)).unwrap();
+        assert_eq!(
+            out,
+            "Reader.kt:2-99\nclass Reader {\n3: val ready\n4: fun start()\n96: fun stop(why: String = \"}\"): Boolean"
+        );
+        assert!(!type_header("fun start() {", "start", Family::Kotlin));
+        assert!(!type_header("struct Reader *make(void) {", "make", Family::TypeFirst));
+    }
+
+    #[test]
+    fn outline_skips_nested_python_definitions() {
+        let code =
+            ["class Player:", "    def play(self):", "        def nested():", "            pass", "    enabled = True"];
+        let mut out = String::new();
+        outline(&mut out, &code, &code, 10, Family::Indented);
+        assert_eq!(out, "class Player:\n12: def play(self):\n15: enabled\n");
     }
 
     #[test]
