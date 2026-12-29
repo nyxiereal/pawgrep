@@ -3,15 +3,24 @@
 pawgrep finds code for coding agents. You describe what you are looking for, and it returns the few places worth reading, with line ranges. It has no embeddings, no model and no background indexing, so it works on the first call in a fresh clone or worktree.
 
 ```console
-$ pawgrep listen together host transfer to another participant
-shared/src/commonMain/kotlin/com/metrolist/shared/ui/listentogether/ListenTogetherScreen.kt:1655-1677 ListenTogetherRoomScreen
-  1655: SectionTitle(stringResource(Res.string.listen_together_participants))
-shared/src/commonMain/kotlin/com/metrolist/shared/listentogether/ListenTogetherManager.kt:682-709 transferHost
-  706: if (_role.value != ListenTogetherRoomRole.HOST || userId == _userId.value) return
-docs/listen-together.md:38-66
-  38: The new host loads the room track and syncs playback even when paused. A transfer keeps the current position.
+$ pawgrep sleep timer fade out
+shared/src/commonMain/kotlin/com/metrolist/shared/playback/SleepTimerController.kt:245-255 private fun updateFade(remainingMs: Long?)
+desktopApp/src/jvmMain/kotlin/com/metrolist/desktop/ui/components/Player.kt:219-240 internal fun SleepTimerDialog(onDismiss: () -> Unit)
+desktopApp/src/jvmMain/kotlin/com/metrolist/desktop/state/playback/DesktopPlaybackController.kt:120-127 private fun sleepTimerState() =
 ...
-$ pawgrep def ListenTogetherManager.transferHost
+$ pawgrep def SleepTimerController.updateFade
+shared/src/commonMain/kotlin/com/metrolist/shared/playback/SleepTimerController.kt:245-255
+    private fun updateFade(remainingMs: Long?) {
+        if (fadeDurationMs == null && remainingMs != null) fadeDurationMs = remainingMs.coerceIn(1L, FADE_DURATION_MS)
+        val fadeDuration = fadeDurationMs ?: FADE_DURATION_MS
+        val gain =
+            if (_state.value.fadeOut && remainingMs != null && remainingMs <= fadeDuration) {
+                remainingMs.toFloat() / fadeDuration
+            } else {
+                1f
+            }
+        applyGain(gain)
+    }
 ```
 
 ## Install
@@ -45,7 +54,7 @@ Cursor (`~/.cursor/mcp.json`) and Antigravity (`~/.gemini/config/mcp_config.json
 
 ## How it works
 
-`search` reads every text file that `.gitignore` allows. It skips hidden files such as `.env`, except CI folders like `.github`. It splits identifiers such as `DefaultStreamResolver` into words and reduces words to a stem so that `resolving` matches `resolver`. It ranks files with BM25 plus file name matches, then picks the best 30-line window in each leading file.
+`search` reads every text file that `.gitignore` allows. It skips hidden files such as `.env`, except CI folders like `.github`. It splits identifiers such as `DefaultStreamResolver` into words and reduces words to a stem so that `resolving` matches `resolver`. It ranks files with BM25 plus file name matches, then looks for the functions in the leading files whose names and bodies match best. It returns up to three places per file.
 
 `definition` recognises definitions by the shape of the line, not with a parser per language. It handles common languages and can miss unusual syntax.
 
@@ -74,19 +83,28 @@ These compare pawgrep 0.1.0 with zvec-grep 0.3.1 (Potion Code embeddings, hybrid
 | Android tree | pawgrep | zvec-grep |
 |---|---:|---:|
 | Files indexed | 1,878,336 | 749,063 |
-| Written during a full build | 1.25 GB | 1,584 GB |
-| Peak RAM during a full build | 167 MB | not measured |
-| Index size | 0.61 GB | 106 GB |
+| Written during a full build | 1.39 GB | 1,584 GB |
+| Peak RAM during a full build | 179 MB | not measured |
+| Index size | 0.67 GB | 106 GB |
 
 For ranking, each query is the subject of a real commit, and a hit means that a file changed by that commit is in the top five.
 
 | Top-five hit rate | Queries | pawgrep | zvec-grep |
 |---|---:|---:|---:|
-| Four repositories used to check parameters | 280 | 0.75 | 0.62 |
+| Four repositories used to check parameters | 280 | 0.77 | 0.62 |
 | Six other repositories | 279 | 0.75 | 0.68 |
-| Android tree | 54 | 0.48 | 0.33 |
+| Android tree | 54 | 0.44 | 0.33 |
 
-pawgrep matches words, not meaning. If the query and the code share no words, it finds nothing useful.
+The second test is closer to how agents ask. The query is the first sentence of a function's doc comment, the comments are removed from the code, and the answer is that function. It has 246 queries over four repositories.
+
+| Plain-language questions | pawgrep | zvec-grep |
+|---|---:|---:|
+| Right file in the top five | 0.61 | 0.57 |
+| Right function inside one of the top five places | 0.39 | 0.43 |
+| Average lines per place | 23 | 236 |
+| Characters returned for ten results | 1,332 | 6,564 |
+
+pawgrep matches words, not meaning. If the query and the code share no words, it finds nothing useful, and a tool with embeddings can do better there.
 
 ## License
 
