@@ -16,8 +16,8 @@ use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 const MAGIC: u64 = u64::from_le_bytes(*b"PAWGREP5");
@@ -30,6 +30,9 @@ const PATH_BLOCK: usize = 64;
 const LIVE_MAX_FILES: u32 = 20_000;
 /// Postings each worker holds before it spills a sorted run, 8 bytes each.
 const RUN_POSTINGS: usize = 9 << 17;
+/// Words of one file to collect before repeats are dropped.
+const MAX_PENDING: usize = 1 << 17;
+const LARGE_FILE: u64 = 1 << 20;
 
 fn hash(namespace: u8, term: &str) -> u64 {
     let mut h = 0xcbf2_9ce4_8422_2325u64;
@@ -581,6 +584,7 @@ fn write_segment(root: &Path, dir: &Path, name: &str, parts: Vec<Listed>, tombs:
     let file = w.inner.get_ref();
     let (next, written) = (AtomicU32::new(0), AtomicU64::new(0));
     let weights: Vec<_> = (0..n).map(|_| AtomicU32::new(0)).collect();
+    let turn = Mutex::new(());
     let work = || -> io::Result<Vec<Run>> {
         let mut runs = Vec::new();
         let mut paths = Vec::new();
@@ -597,10 +601,17 @@ fn write_segment(root: &Path, dir: &Path, name: &str, parts: Vec<Listed>, tombs:
             file.read_exact_at(&mut paths, h[PATHS] + u64::from(start))?;
             let mut input = paths.as_slice();
             let mut base = from;
+            if post.capacity() > RUN_POSTINGS {
+                post = Vec::with_capacity(RUN_POSTINGS);
+            }
             for (id, weight) in weights.iter().enumerate().take(from + RUN_FILES).skip(from) {
                 read_path(&mut input, &mut rel).ok_or(io::ErrorKind::InvalidData)?;
                 let name = std::ffi::OsStr::from_bytes(&rel);
-                if !read_text(&root.join(name), &mut buf) {
+                let path = root.join(name);
+                // Workers take turns with large files, so their buffers do not add up.
+                let large = path.symlink_metadata().is_ok_and(|m| m.size() > LARGE_FILE);
+                let _turn = large.then(|| turn.lock().unwrap_or_else(PoisonError::into_inner));
+                if !read_text(&path, &mut buf) {
                     continue;
                 }
                 let path = String::from_utf8_lossy(&rel);
@@ -612,7 +623,17 @@ fn write_segment(root: &Path, dir: &Path, name: &str, parts: Vec<Listed>, tombs:
                 each_defined_name(&buf, &path, |name| {
                     each_term(name, &mut scratch, |t, c| terms.push(key(DEFINED, t, c)));
                 });
-                each_term(&buf, &mut scratch, |t, c| terms.push(key(CONTENT, t, c)));
+                let mut full = MAX_PENDING;
+                each_term(&buf, &mut scratch, |t, c| {
+                    terms.push(key(CONTENT, t, c));
+                    // A large file repeats its words, so dropping repeats early keeps this list short.
+                    if terms.len() == full {
+                        terms.sort_unstable();
+                        terms.dedup();
+                        full = (terms.len() * 2).max(MAX_PENDING);
+                    }
+                });
+
                 terms.sort_unstable();
                 terms.dedup();
                 if post.len() + terms.len() > RUN_POSTINGS && !post.is_empty() {
@@ -620,6 +641,10 @@ fn write_segment(root: &Path, dir: &Path, name: &str, parts: Vec<Listed>, tombs:
                     base = id;
                 }
                 post.extend(terms.iter().map(|t| t << RUN_BITS | (id - base) as u64));
+                if large {
+                    // One generated file can hold millions of words. Its buffers must not stay for the whole build.
+                    (buf, terms) = (Vec::new(), Vec::new());
+                }
             }
             if !post.is_empty() {
                 runs.push(spill(dir, &mut post, base, &written, next.load(Ordering::Relaxed) as usize >= n)?);

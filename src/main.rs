@@ -62,6 +62,12 @@ fn index_command(args: &[String]) -> Result<(), String> {
     // File names and words from private code should not be readable by other users.
     // SAFETY: umask has no preconditions.
     unsafe { libc::umask(0o077) };
+    // By default glibc keeps freed buffers once a large one was used, which doubles the memory of a build.
+    #[cfg(target_env = "gnu")]
+    // SAFETY: mallopt only sets a tuning value, and no other thread runs yet.
+    unsafe {
+        libc::mallopt(libc::M_MMAP_THRESHOLD, 256 << 10);
+    }
     let (r, secs) = index::timed(&root, full).map_err(|e| e.to_string())?;
     let mb = |b: u64| b as f64 / 1e6;
     let kind = if r.full { "built" } else { "refreshed" };
