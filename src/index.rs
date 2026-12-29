@@ -1086,10 +1086,18 @@ impl Index {
                         ids
                     };
                     let content = postings(CONTENT);
+                    let names = postings(NAME);
                     // Every file below the requested root shares its name, so only the rest of the path counts.
                     let path = if above.iter().any(|(t, c)| matches(t, *c)) {
                         let mut buf = String::new();
                         let (mut input, mut path) = s.paths_from(r.0);
+                        let mut contains = |part: &[u8]| {
+                            let mut found = false;
+                            path_terms(&String::from_utf8_lossy(part), &mut buf, |t, c| found |= matches(t, c));
+                            found
+                        };
+                        let mut dir = Vec::new();
+                        let mut in_dir = false;
                         (r.0..r.1)
                             .filter(|&id| {
                                 if read_path(&mut input, &mut path).is_none() || s.weight(id) == 0.0 {
@@ -1098,20 +1106,20 @@ impl Index {
                                 let Some(rel) = path.strip_prefix(self.prefix.as_slice()) else {
                                     return false;
                                 };
-                                let mut found = false;
-                                path_terms(&String::from_utf8_lossy(rel), &mut buf, |t, c| found |= matches(t, c));
-                                found
+                                // Split at a word boundary so adjacent files can reuse the directory match.
+                                let end = memchr::memrchr(b'/', rel).map_or(0, |i| i + 1);
+                                if dir != rel[..end] {
+                                    dir.clear();
+                                    dir.extend_from_slice(&rel[..end]);
+                                    in_dir = contains(&dir);
+                                }
+                                in_dir || names.binary_search(&id).is_ok() && contains(&rel[end..])
                             })
                             .collect()
                     } else {
                         postings(PATH)
                     };
-                    [
-                        live(content, tombs),
-                        live(path, tombs),
-                        live(postings(NAME), tombs),
-                        live(postings(DEFINED), tombs),
-                    ]
+                    [live(content, tombs), live(path, tombs), live(names, tombs), live(postings(DEFINED), tombs)]
                 })
                 .collect();
             df[t] = lists.iter().map(|l| l[0].len()).sum();
@@ -1295,6 +1303,26 @@ mod tests {
         for (start, end) in [(0, 160), (3, 10), (15, 101), (64, 128), (74, 74), (155, 160)] {
             assert_eq!(ix.base.postings(key(CONTENT, "quartz", false), (start, end)), (start..end).collect::<Vec<_>>());
         }
+    }
+
+    #[test]
+    fn prefix_matches_depend_on_the_relative_directory_and_file_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let ix = index(
+            dir.path(),
+            "scope/",
+            &[
+                ("scope/other/first.rs", b"real"),
+                ("scope/other/scope.rs", b"real"),
+                ("scope/scope/a.rs", b"real"),
+                ("scope/scope/b.rs", b"real"),
+                ("scope/z/c.rs", b"real"),
+            ],
+        );
+        assert_eq!(
+            ix.candidates(&query_terms("scope"), 5).0,
+            [ix.root.join("scope/other/scope.rs"), ix.root.join("scope/scope/a.rs"), ix.root.join("scope/scope/b.rs"),]
+        );
     }
 
     #[test]
