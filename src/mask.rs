@@ -269,6 +269,7 @@ fn template_end(b: &[u8], open: usize, mut width: usize) -> usize {
                     i = comment_end(b, i + 2, quote != b'`');
                     continue;
                 }
+                b'/' if quote == b'`' && regex_starts(b, i) => i = regex_end(b, i).unwrap_or(i),
                 _ => {}
             }
             i += 1;
@@ -299,6 +300,7 @@ mod tests {
         check("a.ts", "x = /[`/{]+/g; {", "x = /      /g; {");
         check("a.ts", "s.replace(/[\",]/, a) {", "s.replace(/    /, a) {");
         check("a.ts", "a / b / c; {", "a / b / c; {");
+        check("a.ts", "`${s.replace(/\"/g, 1)}` {", "`                     ` {");
         check("a.tsx", "<b>{x}</b><br/> `a`", "<b>{x}</b><br/> ` `");
         check("a.cs", "x = @\"a\\\"; {", "x = @\"  \"; {");
         check("a.cs", "$@\"}\n\"\"}\" {", "$@\" \n   \" {");
