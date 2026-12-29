@@ -456,6 +456,7 @@ fn many_definitions_are_listed_not_guessed() {
     fs::remove_file(e.root().join("src/m1.rs")).unwrap();
     fs::remove_file(e.root().join("src/m2.rs")).unwrap();
     let out = e.ok(&["def", "chat"]);
+    assert!(out.starts_with("2 equally good matches"), "{out}");
     assert!(out.contains("body3();") && out.contains("body4();"), "{out}");
 }
 

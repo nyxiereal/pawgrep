@@ -867,6 +867,9 @@ pub fn definition(root: &Path, symbol: &str, deadline: Instant) -> Result<String
         }
         return Ok(out.trim_end().to_string());
     }
+    if ties > 1 {
+        let _ = writeln!(out, "{ties} equally good matches, in no order. `Owner.{name}` picks one:");
+    }
     for d in &defs[..ties] {
         let path = rel(&d.path);
         let Some(s) = Source::read(&d.path, path.clone()) else {
