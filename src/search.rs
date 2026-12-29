@@ -1,5 +1,5 @@
-//! Ranked keyword search: BM25 over whole files, then the best passage inside each leading file.
-use crate::defs::{clip, defined_name, enclosing};
+//! Ranked keyword search over files and the strongest distinct passages in each.
+use crate::defs::{body_end, clip, defined_name, enclosing};
 use crate::files::{self, read_text};
 use crate::index::Index;
 use crate::mask::{family, mask};
@@ -74,9 +74,9 @@ impl Matcher {
     }
 
     // Counting needs every overlap, but unlike passage scoring it does not depend on match order.
-    fn occurrences(&self, b: &[u8], mut f: impl FnMut(usize)) {
+    fn occurrences(&self, b: &[u8], mut f: impl FnMut(usize, usize)) {
         if self.finders.is_empty() || b.len() < 256 {
-            return self.each(b, |_, t| f(t));
+            return self.each(b, f);
         }
         const BLOCK: usize = 8192;
         // Look ahead far enough for the longest term. Only the block containing its start counts it.
@@ -95,7 +95,7 @@ impl Matcher {
                         break;
                     }
                     if self.matches(b, start + at, t) {
-                        f(t);
+                        f(start + at, t);
                     }
                     from = at + 1;
                 }
@@ -133,25 +133,62 @@ pub fn path_weight(rel: &str, wants_tests: bool) -> f32 {
     }
 }
 
+const SECTION: usize = 32 * 1024;
+const MAX_SECTIONS: usize = 16;
+const PLACE_WEIGHTS: [f32; 3] = [1.0, 0.78, 0.65];
+
 struct Hit {
+    /// Keep the section that declares a name even if another section mentions it more often.
+    declaration: Option<usize>,
+    sections: Vec<[u8; MAX_TERMS]>,
     path: PathBuf,
     rel: String,
     len: usize,
     tf: [u16; MAX_TERMS],
 }
 
+// A declaration can lose to dozens of short imports before we even look at the matching lines.
+fn declares(buf: &[u8], at: usize, term: &Term, rel: &str) -> bool {
+    if at > 0 && is_word(buf[at - 1]) {
+        return false;
+    }
+    let from = at.saturating_sub(400);
+    let start = memchr::memrchr(b'\n', &buf[from..at]).map_or(0, |i| from + i + 1);
+    if at - start >= 400 {
+        return false;
+    }
+    let slice = &buf[start..buf.len().min(start + 401)];
+    let line = &slice[..memchr::memchr(b'\n', slice).unwrap_or(slice.len())];
+    let Ok(line) = std::str::from_utf8(line) else { return false };
+    defined_name(line, family(rel))
+        .is_some_and(|(s, e)| s + start == at && (term.compound || part_end(line.as_bytes(), s) == e))
+}
+
 fn count(m: &Matcher, root: &Path, path: &Path, buf: &[u8]) -> Option<Hit> {
     let mut tf = [0u16; MAX_TERMS];
     let mut any = false;
-    m.occurrences(buf, |t| {
+    let rel = path.strip_prefix(root).unwrap_or(path).to_string_lossy();
+    let mut declaration = None;
+    let mut sections = if buf.len() > MAX_SECTIONS * SECTION {
+        vec![[0u8; MAX_TERMS]; buf.len().div_ceil(SECTION)]
+    } else {
+        Vec::new()
+    };
+    m.occurrences(buf, |at, t| {
+        let term = &m.terms[t];
+        if declaration.is_none() && (term.compound || m.terms.len() == 1) && declares(buf, at, term, &rel) {
+            declaration = Some(at / SECTION);
+        }
+        if let Some(counts) = sections.get_mut(at / SECTION) {
+            counts[t] = counts[t].saturating_add(1);
+        }
         tf[t] = tf[t].saturating_add(1);
         any = true;
     });
-    let rel = path.strip_prefix(root).unwrap_or(path).to_string_lossy();
     if !any {
         m.each(rel.as_bytes(), |_, _| any = true);
     }
-    any.then(|| Hit { path: path.to_path_buf(), rel: rel.into_owned(), len: buf.len(), tf })
+    any.then(|| Hit { declaration, sections, path: path.to_path_buf(), rel: rel.into_owned(), len: buf.len(), tf })
 }
 
 /// Run `visit` over `paths` on several threads. The flag is true when the deadline cut it short.
@@ -199,7 +236,16 @@ pub struct Found {
 }
 
 pub fn search(root: &Path, query: &str, limit: usize, deadline: Instant) -> Result<Found, String> {
-    let terms = query_terms(query);
+    let mut terms = query_terms(query);
+    const WEAK: &[&str] = &[
+        "whether", "return", "given", "would", "could", "should", "if", "other", "also", "only", "than", "through",
+        "must", "may", "such", "both", "each",
+    ];
+    // Keep short queries literal. Words such as return and if may be the code being sought.
+    let useful = |t: &Term| !WEAK.contains(&t.text.as_str());
+    if terms.len() > 5 && terms.iter().filter(|t| useful(t)).count() >= 2 {
+        terms.retain(useful);
+    }
     if terms.is_empty() {
         return Err("query has no searchable words".into());
     }
@@ -243,13 +289,19 @@ pub fn search(root: &Path, query: &str, limit: usize, deadline: Instant) -> Resu
         }
         (df, scanned, bytes / scanned.max(1))
     });
-    let idf: Vec<f32> = df
+    let mut idf: Vec<f32> = df
         .iter()
         .map(|&d| {
             let (d, t) = (d as f32, total.max(d) as f32);
             (1.0 + (t - d + 0.5) / (d + 0.5)).ln()
         })
         .collect();
+    // A compound already gets votes for its parts.
+    for (w, term) in idf.iter_mut().zip(&m.terms) {
+        if term.compound {
+            *w *= 0.5;
+        }
+    }
     let all_idf: f32 = idf.iter().sum::<f32>().max(f32::MIN_POSITIVE);
     let mean = mean.max(1) as f32;
     let wants_tests = m.terms.iter().any(|t| matches!(t.text.as_str(), "test" | "spec" | "fixture"));
@@ -261,12 +313,12 @@ pub fn search(root: &Path, query: &str, limit: usize, deadline: Instant) -> Resu
     let mut ranked: Vec<(f32, &Hit)> = hits
         .iter()
         .map(|h| {
-            let norm = BM25_K1 * (0.5 + 0.5 * h.len as f32 / mean);
+            let norm = BM25_K1 * (0.5 + 0.5 * (h.len as f32 / mean).min(200.0));
             let (mut score, mut covered) = (0.0, 0.0);
             let mut in_path = [0.0f32; MAX_TERMS];
             let name_at = h.rel.rfind('/').map_or(0, |i| i + 1);
             m.each(h.rel.as_bytes(), |at, t| {
-                in_path[t] = in_path[t].max(if at >= name_at { 1.6 } else { 0.8 });
+                in_path[t] = in_path[t].max(if at >= name_at { 2.0 } else { 0.8 });
             });
             for t in 0..n {
                 let c = f32::from(h.tf[t]);
@@ -276,17 +328,92 @@ pub fn search(root: &Path, query: &str, limit: usize, deadline: Instant) -> Resu
                     covered += weight;
                 }
             }
+            for block in &h.sections {
+                let local = section_score(block, &idf, mean);
+                score = score.max(0.75 * local);
+            }
             (score * (1.0 - coverage + coverage * covered / all_weight) * path_weight(&h.rel, wants_tests), h)
         })
         .collect();
     ranked.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.rel.cmp(&b.1.rel)));
-    ranked.truncate(CANDIDATES);
+    // Reserve room beyond the normal cutoff for files that declare an identifier in the query.
+    let mut position = 0;
+    ranked.retain(|(_, h)| {
+        position += 1;
+        position <= CANDIDATES || h.declaration.is_some()
+    });
+    ranked.truncate(2 * CANDIDATES);
     let top = ranked.first().map_or(1.0, |r| r.0).max(f32::MIN_POSITIVE);
 
     let mut places = passages(&ranked, &m, &idf, top, all_idf, wants_tests);
     places.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.rel.cmp(&b.rel)));
     places.truncate(limit.clamp(1, MAX_LIMIT));
     Ok(Found { places, note })
+}
+
+fn section_score(counts: &[u8; MAX_TERMS], idf: &[f32], mean: f32) -> f32 {
+    let norm = BM25_K1 * (0.5 + 0.5 * SECTION as f32 / mean);
+    counts.iter().zip(idf).map(|(&c, &weight)| (1.0 + weight) * c as f32 * (BM25_K1 + 1.0) / (c as f32 + norm)).sum()
+}
+
+// Limit the amount of source we mask and split into lines for a multi-megabyte file.
+fn best_sections(h: &Hit, buf: &[u8], m: &Matcher, idf: &[f32]) -> Vec<Place> {
+    let mut ranked: Vec<_> = h
+        .sections
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| b.iter().any(|&v| v > 0))
+        .map(|(i, b)| (section_score(b, idf, SECTION as f32 / 4.0), i))
+        .collect();
+    ranked.sort_by(|a, b| {
+        let declared = |i| h.declaration == Some(i);
+        declared(b.1).cmp(&declared(a.1)).then_with(|| b.0.total_cmp(&a.0))
+    });
+    ranked.truncate(MAX_SECTIONS);
+    if ranked.is_empty() {
+        // Small files need just one pass. A path-only match points at the beginning.
+        ranked.push((0.0, 0));
+    }
+    ranked.sort_unstable_by_key(|r| r.1);
+    let mut out = Vec::new();
+    let mut offset = 0;
+    let mut file_score = 0.0f32;
+    let mut lines = 0;
+    for (_, i) in ranked {
+        // Include complete lines across section boundaries. Adjacent sections can share a match.
+        let start = (i * SECTION).min(buf.len());
+        let end = if h.sections.is_empty() { buf.len() } else { ((i + 1) * SECTION).min(buf.len()) };
+        let start = memchr::memrchr(b'\n', &buf[..start]).map_or(0, |i| i + 1);
+        let end = memchr::memchr(b'\n', &buf[end..]).map_or(buf.len(), |i| end + i + 1);
+        if start == end {
+            continue;
+        }
+        lines += memchr::memchr_iter(b'\n', &buf[offset..start]).count();
+        offset = start;
+        let (places, context) = passage(m, idf, &crate::text::source(&buf[start..end]), &h.rel);
+        file_score = file_score.max(context);
+        for mut p in places {
+            p.start += lines;
+            p.end += lines;
+            for (n, _) in &mut p.lines {
+                *n += lines;
+            }
+            out.push(p);
+        }
+    }
+
+    out.sort_by(|a, b| b.score.total_cmp(&a.score));
+    let mut unique: Vec<Place> = Vec::with_capacity(PLACE_WEIGHTS.len());
+    for mut p in out {
+        p.score += file_score;
+        if unique.iter().all(|q| q.end < p.start || p.end < q.start) {
+            unique.push(p);
+            if unique.len() == PLACE_WEIGHTS.len() {
+                break;
+            }
+        }
+    }
+    unique
 }
 
 /// Score the leading files independently. Keep their order for tied results.
@@ -301,10 +428,10 @@ fn passages(ranked: &[(f32, &Hit)], m: &Matcher, idf: &[f32], top: f32, all_idf:
             if !read_text(&h.path, &mut buf) {
                 continue;
             }
-            let mut p = passage(m, idf, &crate::text::source(&buf), &h.rel);
-            p.score = score / top + p.score / all_idf * path_weight(&h.rel, wants_tests);
-            p.rel.clone_from(&h.rel);
-            places.push((i, p));
+            for (j, mut p) in best_sections(h, &buf, m, idf).into_iter().enumerate() {
+                p.score = (score / top + p.score / all_idf * path_weight(&h.rel, wants_tests)) * PLACE_WEIGHTS[j];
+                places.push((i, p));
+            }
         }
         places
     };
@@ -352,127 +479,154 @@ pub fn import_lines(code: &[&str]) -> Vec<bool> {
         .collect()
 }
 
-/// The window of lines that covers the most query weight.
-fn passage(m: &Matcher, idf: &[f32], text: &str, rel: &str) -> Place {
+/// Score each matching line with its nearby hits and the start of its function body.
+/// Return file-wide evidence separately so it cannot change the order within a file.
+fn passage(m: &Matcher, idf: &[f32], text: &str, rel: &str) -> (Vec<Place>, f32) {
     let (fam, masked) = (family(rel), mask(text, rel));
     let mut code = Vec::with_capacity(memchr::memchr_iter(b'\n', masked.as_bytes()).count() + 1);
     code.extend(masked.lines());
     let imports = import_lines(&code);
     let base = masked.as_ptr() as usize;
-    // Masking preserves byte offsets, including newlines.
     let original = |i: usize| {
         let start = code[i].as_ptr() as usize - base;
         text[start..].lines().next().unwrap_or_default()
     };
-    // Each term counts once per line. Import lines only count when nothing else matches.
-    let (mut hits, mut imported) = (Vec::<(usize, usize)>::new(), Vec::new());
-    let (mut at_line, mut seen) = (usize::MAX, 0u32);
+    let mut hits = Vec::<(usize, u32)>::new();
     m.each(text.as_bytes(), |at, t| {
         let line = code.partition_point(|l| l.as_ptr() as usize <= base + at) - 1;
-        if line != at_line {
-            (at_line, seen) = (line, 0);
-        }
-        if seen & (1 << t) == 0 {
-            seen |= 1 << t;
-            if imports[line] { imported.push((line, t)) } else { hits.push((line, t)) }
+        if let Some((last, terms)) = hits.last_mut()
+            && *last == line
+        {
+            *terms |= 1 << t;
+        } else {
+            hits.push((line, 1 << t));
         }
     });
-    if hits.is_empty() {
-        hits = imported;
+    let import_only = hits.iter().all(|&(l, _)| imports[l]);
+    if !import_only {
+        hits.retain(|&(l, _)| !imports[l]);
     }
-    // Hits arrive in line order, so each line is checked for a definition once.
-    let (mut checked, mut in_name) = (usize::MAX, [false; MAX_TERMS]);
-    let names: Vec<bool> = hits
-        .iter()
-        .map(|&(l, t)| {
-            if checked != l {
-                (checked, in_name) = (l, [false; MAX_TERMS]);
-                if let Some((s, e)) = defined_name(code[l], fam) {
-                    m.each(&code[l].as_bytes()[s..e], |_, x| in_name[x] = true);
+    if hits.is_empty() {
+        let empty = Place {
+            rel: rel.to_string(),
+            start: 1,
+            end: code.len().clamp(1, WINDOW),
+            label: None,
+            lines: Vec::new(),
+            score: 0.0,
+        };
+        return (vec![empty], 0.0);
+    }
+    let weight = |mut terms: u32| {
+        let mut sum = 0.0;
+        while terms != 0 {
+            sum += idf[terms.trailing_zeros() as usize];
+            terms &= terms - 1;
+        }
+        sum
+    };
+    let mut ranked = Vec::with_capacity(hits.len());
+    let mut peak = 0.0f32;
+    let mut all_names = 0u32;
+    let mut context = 0u32;
+    m.each(rel.rsplit('/').next().unwrap_or(rel).as_bytes(), |_, t| context |= 1 << t);
+    const RADIUS: usize = 48;
+    let mut start = 0;
+    let mut end = 0;
+    for (i, &(l, mask)) in hits.iter().enumerate() {
+        while end < hits.len() && hits[end].0 <= l + RADIUS {
+            end += 1;
+        }
+        while hits[start].0 + RADIUS < l {
+            start += 1;
+        }
+        // A word earns credit on its first and second matching lines only.
+        let mut terms = 0;
+        let mut repeated = 0;
+        for &(_, bits) in &hits[start..end] {
+            repeated |= terms & bits;
+            terms |= bits;
+        }
+        let mut names = 0;
+        let mut func = false;
+        let mut exact = false;
+        if let Some((s, e)) = defined_name(code[l], fam) {
+            m.each(&code[l].as_bytes()[s..e], |_, t| names |= 1 << t);
+            exact = m.terms.iter().any(|t| t.text.eq_ignore_ascii_case(&code[l][s..e]));
+            func = code[l][e..].trim_start().starts_with(['(', '<']);
+        }
+        peak = peak.max(weight(mask));
+        all_names |= names;
+        // A file name gives context. Its words alone cannot distinguish functions in that file.
+        let mut bonus = 0.0;
+        if func && names & !context != 0 {
+            let close = body_end(&code[..code.len().min(l + 20)], l, fam);
+            let mut seen = 0;
+            let mut repeated = 0;
+            let mut three_lines = 0;
+            for &(_, bits) in hits[i + 1..end].iter().take_while(|(at, _)| *at <= close) {
+                three_lines |= repeated & bits;
+                repeated |= seen & bits;
+                seen |= bits;
+            }
+            bonus = 0.8 * weight(seen & !context) + 1.2 * weight(three_lines & !context);
+            // A short name is useful when several words in its body corroborate it.
+            if exact && seen.count_ones() >= 3 {
+                bonus += 3.0 * weight(names);
+            }
+        }
+        let score = weight(terms | context)
+            + 0.18 * weight(repeated)
+            + 0.25 * weight(mask)
+            + weight(names & !context) * (if func { 1.0 } else { 0.25 } + 0.25 * names.count_ones() as f32)
+            + bonus;
+        ranked.push((score, l, start, end));
+    }
+    let mut out: Vec<Place> = Vec::with_capacity(PLACE_WEIGHTS.len());
+    for _ in 0..PLACE_WEIGHTS.len() {
+        let Some(&(score, at, start, end)) = ranked
+            .iter()
+            .rev()
+            .filter(|&&(_, _, start, end)| out.iter().all(|p| hits[start].0 >= p.end || hits[end - 1].0 + 1 < p.start))
+            .max_by(|a, b| a.0.total_cmp(&b.0))
+        else {
+            break;
+        };
+        let label = enclosing(&code, at, fam);
+        let first = hits[start].0;
+        let first = enclosing(&code, first, fam).filter(|&f| f <= first && first - f < 24).unwrap_or(first);
+        let last = hits[end - 1].0;
+        // Include the end of a short function when several nearby lines match.
+        let last = if first < last
+            && let Some(l) = enclosing(&code, last, fam)
+            && last.abs_diff(l) < 24
+        {
+            let close = body_end(&code[..code.len().min(last + 25)], l, fam);
+            if close > last && close - last < 24 { close } else { last }
+        } else {
+            last
+        };
+        out.push(Place {
+            rel: rel.to_string(),
+            start: first.min(label.filter(|&l| at.abs_diff(l) <= WINDOW).unwrap_or(first)) + 1,
+            end: last + 1,
+            label: label.filter(|&l| l != at || first == at).map(|l| {
+                if l != at
+                    && let Some((s, e)) = defined_name(code[l], fam)
+                {
+                    return code[l][s..e].to_string();
                 }
-            }
-            in_name[t]
-        })
-        .collect();
-
-    // Count each term once across all definition names, and once on the strongest line.
-    let (mut line_score, mut peak) = (0.0, 0.0f32);
-    let mut defined = 0u32;
-    let mut definition_score = 0.0;
-    let mut counts = vec![0u32; idf.len()];
-    let mut named = vec![0u32; idf.len()];
-    let (mut best, mut span) = (0.0f32, (0, 0));
-    let mut lo = 0;
-    for hi in 0..hits.len() {
-        let (line, t) = hits[hi];
-        if names[hi] && defined & (1 << t) == 0 {
-            defined |= 1 << t;
-            definition_score += idf[t];
-        }
-        line_score += idf[t];
-        counts[t] += 1;
-        named[t] += u32::from(names[hi]);
-        if hits.get(hi + 1).is_some_and(|h| h.0 == line) {
-            continue;
-        }
-        peak = peak.max(line_score);
-        line_score = 0.0;
-        while hits[lo].0 + WINDOW <= line {
-            counts[hits[lo].1] -= 1;
-            named[hits[lo].1] -= u32::from(names[lo]);
-            lo += 1;
-        }
-        let s: f32 = (0..idf.len())
-            .filter(|&i| counts[i] > 0)
-            .map(|i| idf[i] * (1.0 + 0.15 * (counts[i] as f32).ln() + if named[i] > 0 { 0.6 } else { 0.0 }))
-            .sum();
-        if s > best {
-            (best, span) = (s, (lo, hi));
-        }
+                clip(original(l).trim(), 110).trim_end_matches('{').trim_end().to_string()
+            }),
+            lines: if label == Some(at) && first == at {
+                Vec::new()
+            } else {
+                vec![(at + 1, clip(original(at).trim(), 95).trim_end().to_string())]
+            },
+            score: 0.22 * score,
+        });
     }
-    let empty = Place {
-        rel: String::new(),
-        start: 1,
-        end: code.len().clamp(1, WINDOW),
-        label: None,
-        lines: Vec::new(),
-        score: 0.0,
-    };
-    if hits.is_empty() {
-        return empty;
-    }
-    let (first, last) = (hits[span.0].0, hits[span.1].0);
-
-    // Each term already occurs at most once per line.
-    let mut strongest = 0.0;
-    let mut at = first;
-    for group in hits[span.0..=span.1].chunk_by(|a, b| a.0 == b.0) {
-        let weight = group.iter().map(|&(_, t)| idf[t]).sum::<f32>();
-        if weight > strongest {
-            (strongest, at) = (weight, group[0].0);
-        }
-    }
-    let label = enclosing(&code, at, fam);
-    let shown = if label == Some(at) {
-        Vec::new()
-    } else {
-        vec![(at + 1, clip(original(at).trim(), 110).trim_end().to_string())]
-    };
-    Place {
-        start: first + 1,
-        end: last + 1,
-        label: label.map(|l| {
-            if l != at
-                && let Some((s, e)) = defined_name(code[l], fam)
-            {
-                return code[l][s..e].to_string();
-            }
-            clip(original(l).trim(), 110).trim_end_matches('{').trim_end().to_string()
-        }),
-        lines: shown,
-        score: 0.5 * best + 0.6 * peak + 0.4 * definition_score,
-        ..empty
-    }
+    (out, if import_only { 0.0 } else { 0.65 * peak + 0.4 * weight(all_names) })
 }
 
 /// Compact text for a model. Drops detail before it drops places.
@@ -511,7 +665,7 @@ mod tests {
     #[test]
     fn rewards_terms_together_and_in_definition_names() {
         let m = Matcher::new(query_terms("parse message")).unwrap();
-        let rank = |text| passage(&m, &[1.0, 1.0], text, "lib.rs");
+        let rank = |text| passage(&m, &[1.0, 1.0], text, "lib.rs").0.remove(0);
         let apart = rank("parse();\nmessage();");
         let together = rank("parse_message();");
         let definition = rank("fn parse_message() {}");
@@ -539,7 +693,7 @@ mod tests {
             let mut expected = [0; MAX_TERMS];
             let mut actual = [0; MAX_TERMS];
             m.each(&input, |_, t| expected[t] += 1);
-            m.occurrences(&input, |t| actual[t] += 1);
+            m.occurrences(&input, |_, t| actual[t] += 1);
             assert_eq!(actual, expected, "offset {offset}");
         }
     }
@@ -548,8 +702,54 @@ mod tests {
     fn passage_shows_original_lines_after_masking() {
         let m = Matcher::new(query_terms("target")).unwrap();
         let text = "// żółw\r\nfn show() {\r\n    emit(\"target\"); // comment\r\n}\r\n";
-        let p = passage(&m, &[1.0], text, "x.rs");
+        let p = passage(&m, &[1.0], text, "x.rs").0.remove(0);
         assert_eq!(p.label.as_deref(), Some("show"));
         assert_eq!(p.lines, [(3, "emit(\"target\"); // comment".to_string())]);
+    }
+
+    #[test]
+    fn matching_method_beats_a_repeated_type() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("TaskRunner.cpp"), "void TaskRunner::run() {}\n".repeat(100)).unwrap();
+        std::fs::write(
+            root.path().join("Policy.cpp"),
+            "void Policy::chooseRetryDelayForFailure() {\n    updatePendingFailure();\n}\n",
+        )
+        .unwrap();
+        let found = search(
+            root.path(),
+            "TaskRunner choose retry delay for pending failure",
+            1,
+            Instant::now() + std::time::Duration::from_secs(5),
+        )
+        .unwrap();
+        assert_eq!(found.places[0].rel, "Policy.cpp");
+    }
+
+    #[test]
+    fn declarations_survive_the_file_cutoff() {
+        let root = tempfile::tempdir().unwrap();
+        for i in 0..CANDIDATES {
+            std::fs::write(root.path().join(format!("f{i}.kt")), "import app.UserProfile\n").unwrap();
+        }
+        let declaration = format!("class UserProfile {{\n    // {}\n}}\n", "padding ".repeat(25));
+        std::fs::write(root.path().join("model.kt"), declaration).unwrap();
+        let found = search(root.path(), "UserProfile", 1, Instant::now() + std::time::Duration::from_secs(5)).unwrap();
+        assert_eq!(found.places[0].rel, "model.kt");
+        assert_eq!(found.places[0].start, 1);
+    }
+
+    #[test]
+    fn sections_preserve_line_numbers_and_distinct_places() {
+        let m = Matcher::new(query_terms("parse message")).unwrap();
+        let mut text = "\n".repeat(SECTION * MAX_SECTIONS - 5);
+        text.push_str("fn parse_message() {}\n");
+        text.push_str(&"\n".repeat(2 * SECTION));
+        text.push_str("fn handle() {\n    parse_message();\n}\n");
+        let hit = count(&m, Path::new("."), Path::new("x.rs"), text.as_bytes()).unwrap();
+        let places = best_sections(&hit, text.as_bytes(), &m, &[1., 1.]);
+        assert_eq!(places.len(), 2);
+        assert_eq!(places[0].start, SECTION * MAX_SECTIONS - 4);
+        assert_eq!(places[1].lines[0].0, SECTION * (MAX_SECTIONS + 2) - 2);
     }
 }

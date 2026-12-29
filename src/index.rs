@@ -1054,8 +1054,9 @@ impl Index {
             for (i, &score) in scores[n].iter().enumerate() {
                 let id = r.0 + i as u32;
                 if score > 0.0 {
-                    // Large files hold many words by chance.
-                    ranked.push((score / (1.0 + seg.meta(id).size as f32 / 300_000.0) * seg.weight(id), n, id));
+                    // Keep large files in reach so search can score their best sections.
+                    let penalty = 1.0 + seg.meta(id).size.min(120_000) as f32 / 300_000.0;
+                    ranked.push((score / penalty * seg.weight(id), n, id));
                 }
             }
         }
