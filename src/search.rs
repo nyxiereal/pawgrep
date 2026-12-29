@@ -3,7 +3,9 @@ use crate::defs::{body_end, body_within, clip, defined_name, enclosing};
 use crate::files::{self, read_text};
 use crate::index::Index;
 use crate::mask::{Family, family, mask};
-use crate::text::{MAX_TERMS, MAX_WORD, Term, each_term, is_word, part_end, part_starts, query_terms, stem};
+use crate::text::{
+    MAX_TERMS, MAX_WORD, Term, each_term, part_end, part_starts, query_terms, stem, word_ends, word_starts,
+};
 use aho_corasick::{AhoCorasick, AhoCorasickKind, MatchKind};
 use memchr::memmem::Finder;
 use std::fmt::Write;
@@ -475,7 +477,7 @@ fn passage_ceiling(idf: &[f32], all: f32, context: u32) -> f32 {
             bonus += 3.0 * all;
         }
     }
-    let line = all + 0.18 * all + 0.25 * all + other * (1.0 + 0.25 * idf.len() as f32) + bonus;
+    let line = all + 0.75 * all + 0.18 * all + 0.25 * all + other * (3.0 + 0.25 * idf.len() as f32) + bonus;
     0.22 * line + (0.65 * all + 0.4 * all)
 }
 
@@ -629,6 +631,7 @@ fn passage(m: &Matcher, idf: &[f32], text: &str, rel: &str) -> (Vec<Place>, f32)
     let mut peak = 0.0f32;
     let mut all_names = 0u32;
     let context = filename_terms(m, rel);
+    let mut scratch = String::new();
     const RADIUS: usize = 48;
     let mut start = 0;
     let mut end = 0;
@@ -642,17 +645,28 @@ fn passage(m: &Matcher, idf: &[f32], text: &str, rel: &str) -> (Vec<Place>, f32)
         // A word earns credit on its first and second matching lines only.
         let mut terms = 0;
         let mut repeated = 0;
-        for &(_, bits) in &hits[start..end] {
+        let mut nearby = 0;
+        for &(line, bits) in &hits[start..end] {
+            if line.abs_diff(l) <= 4 {
+                nearby |= bits;
+            }
             repeated |= terms & bits;
             terms |= bits;
         }
         let mut names = 0;
+        let mut name_coverage = 0.0;
         let mut func = false;
         let mut exact = false;
         if let Some((s, e)) = defined_name(code[l], fam) {
             m.each(&code[l].as_bytes()[s..e], |_, t| names |= 1 << t);
             exact = m.terms.iter().any(|t| t.text.eq_ignore_ascii_case(&code[l][s..e]));
             func = code[l][e..].trim_start().starts_with(['(', '<']);
+            if func && names & !context != 0 {
+                // Prefer a query that describes the whole name over one matching a single part.
+                let mut parts = 0;
+                each_term(&code[l].as_bytes()[s..e], &mut scratch, |_, compound| parts += u32::from(!compound));
+                name_coverage = (names.count_ones() as f32 / parts.max(1) as f32).min(1.0);
+            }
         }
         peak = peak.max(weight(mask));
         all_names |= names;
@@ -675,9 +689,11 @@ fn passage(m: &Matcher, idf: &[f32], text: &str, rel: &str) -> (Vec<Place>, f32)
             }
         }
         let score = weight(terms | context)
+            + 0.75 * weight(nearby)
             + 0.18 * weight(repeated)
             + 0.25 * weight(mask)
-            + weight(names & !context) * (if func { 1.0 } else { 0.25 } + 0.25 * names.count_ones() as f32)
+            + weight(names & !context)
+                * (if func { 1.0 + 2.0 * name_coverage } else { 0.25 } + 0.25 * names.count_ones() as f32)
             + bonus;
         ranked.push((score, l));
     }
@@ -789,6 +805,22 @@ mod tests {
     }
 
     #[test]
+    fn prefers_a_function_whose_whole_name_matches() {
+        let m = Matcher::new(query_terms("parse message")).unwrap();
+        let text = "fn parse_message_header() {}\nfn parse_message() {}";
+        let places = passage(&m, &[1.0, 1.0], text, "lib.rs").0;
+        assert_eq!(places[0].start, 2);
+    }
+
+    #[test]
+    fn prefers_nearby_matches_within_the_same_window() {
+        let m = Matcher::new(query_terms("parse message")).unwrap();
+        let text = "parse();\n\n\n\n\n\nmessage();\nparse();";
+        let places = passage(&m, &[1.0, 1.0], text, "lib.rs").0;
+        assert_eq!(places[0].lines[0].0, 7);
+    }
+
+    #[test]
     fn block_counts_agree_with_overlapping_matches() {
         fn check(m: &Matcher, input: &[u8]) {
             let mut expected = Vec::new();
@@ -821,7 +853,21 @@ mod tests {
             seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
             (seed >> 8) as usize
         };
-        let words = [" fooFoo ", "id", "HTTPServer", "żółw", "resolving", "foo_foo", "sha256", "HTTP", "\n"];
+        let words = [
+            "\u{feff}",
+            "“",
+            "…",
+            "\u{200d}",
+            " fooFoo ",
+            "id",
+            "HTTPServer",
+            "żółw",
+            "resolving",
+            "foo_foo",
+            "sha256",
+            "HTTP",
+            "\n",
+        ];
         for query in [
             "fooFoo HTTPServer httpserver resolve id",
             "fooFoo HTTPServer resolve id żółw foo_foo sha256",
