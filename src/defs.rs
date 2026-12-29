@@ -630,6 +630,11 @@ fn indented_end(lines: &[&str], start: usize) -> usize {
         if l.trim().is_empty() {
             continue;
         }
+        // A multiline string can close at column zero with a comma or parenthesis after it.
+        if l.as_bytes().first() == Some(&STRING_LINE) {
+            end = i;
+            continue;
+        }
         // A closing bracket at the starting indent ends the signature, not the body.
         if indent(l) < base || indent(l) == base && !l.trim_start().starts_with([')', ']']) {
             break;
@@ -1310,6 +1315,7 @@ mod tests {
             ("a.py", "def a():\n    x = 1\n\n    return x\n\ndef b():", 3),
             ("a.py", "def a(x={}, y='}'):\n    s = \"\"\"\ncol0\n\"\"\"\n    return s\nb = 1", 4),
             ("a.py", "def a(\n    x,\n):\n    return x\nb = 1", 3),
+            ("a.py", "    def a(self):\n        emit(\"\"\"body\ntext\n\"\"\")\n        return 1\n    def b(self):", 4),
             ("a.rb", "def a\n  1\nend\ndef b", 2),
             ("a.c", "int a(int x,\n      int y)\n{\n  return 1; /* } */\n}\nint b;", 4),
             ("a.kt", "val a = 1\nval b = 2", 0),
