@@ -7,16 +7,79 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 const KEYWORDS: &[&str] = &[
-    "fn", "func", "fun", "function", "def", "class", "struct", "enum", "trait", "interface", "object", "type",
-    "typedef", "module", "mod", "macro", "macro_rules", "record", "union", "namespace", "protocol", "extension",
-    "typealias", "annotation", "defmodule", "defp", "sub", "proc", "procedure", "package", "message", "service",
-    "actor", "extend",
+    "fn",
+    "func",
+    "fun",
+    "function",
+    "def",
+    "class",
+    "struct",
+    "enum",
+    "trait",
+    "interface",
+    "object",
+    "type",
+    "typedef",
+    "module",
+    "mod",
+    "macro",
+    "macro_rules",
+    "record",
+    "union",
+    "namespace",
+    "protocol",
+    "extension",
+    "typealias",
+    "annotation",
+    "defmodule",
+    "defp",
+    "sub",
+    "proc",
+    "procedure",
+    "package",
+    "message",
+    "service",
+    "actor",
+    "extend",
 ];
 const BINDINGS: &[&str] = &["const", "static", "val", "var", "let", "final", "local", "constexpr", "export"];
 const NOT_TYPES: &[&str] = &[
-    "return", "new", "else", "throw", "case", "goto", "delete", "await", "if", "in", "is", "as", "and", "or", "not",
-    "while", "for", "switch", "yield", "import", "from", "use", "using", "include", "require", "assert", "raise",
-    "echo", "do", "when", "match", "print", "co_return", "typeof", "sizeof", "catch",
+    "return",
+    "new",
+    "else",
+    "throw",
+    "case",
+    "goto",
+    "delete",
+    "await",
+    "if",
+    "in",
+    "is",
+    "as",
+    "and",
+    "or",
+    "not",
+    "while",
+    "for",
+    "switch",
+    "yield",
+    "import",
+    "from",
+    "use",
+    "using",
+    "include",
+    "require",
+    "assert",
+    "raise",
+    "echo",
+    "do",
+    "when",
+    "match",
+    "print",
+    "co_return",
+    "typeof",
+    "sizeof",
+    "catch",
 ];
 /// Keywords C also uses in front of a type name, as in `struct foo *bar(void)`.
 const TYPE_KEYWORDS: &[&str] = &["struct", "enum", "union", "class"];
@@ -61,10 +124,17 @@ pub fn def_strength(line: &str, start: usize, end: usize) -> u8 {
         let type_use = TYPE_KEYWORDS.contains(&kw) && {
             let next = after.split(|c: char| !(c.is_alphanumeric() || c == '_')).next().unwrap_or("");
             let named = words(gap).any(|w| !KEYWORDS.contains(&w));
-            gap.contains(['*', '&']) || after.starts_with(['*', '&']) || (named && after.starts_with('('))
+            gap.contains(['*', '&'])
+                || after.starts_with(['*', '&'])
+                || (named && after.starts_with('('))
                 || (!next.is_empty() && !AFTER_TYPE.contains(&next))
         };
-        if receiver && !type_use && gap.starts_with([' ', '\t', '!']) && !before.ends_with(['.', '(', '=', ',', '"']) && !used {
+        if receiver
+            && !type_use
+            && gap.starts_with([' ', '\t', '!'])
+            && !before.ends_with(['.', '(', '=', ',', '"'])
+            && !used
+        {
             return if after.starts_with(';') { 1 } else { 4 };
         }
     }
@@ -111,7 +181,8 @@ pub fn enclosing(lines: &[&str], at: usize) -> Option<usize> {
     let depth = indent(lines[at]);
     let is_scope = |l: usize| {
         name_with_strength(lines[l]).is_some_and(|(s, _, strength)| {
-            strength >= 3 && !words(&lines[l][..s]).any(|w| BINDINGS.contains(&w) && !matches!(w, "static" | "final" | "export"))
+            strength >= 3
+                && !words(&lines[l][..s]).any(|w| BINDINGS.contains(&w) && !matches!(w, "static" | "final" | "export"))
         })
     };
     (at.saturating_sub(400)..=at).rev().find(|&l| (l == at || indent(lines[l]) < depth) && is_scope(l))
@@ -209,7 +280,8 @@ pub fn body_end(lines: &[&str], start: usize) -> usize {
         // No brace so far. The next line decides between an indented body and a one-line definition.
         let Some(next) = lines.get(n + 1) else { return n };
         let t = next.trim_start();
-        let continues = t.starts_with(['{', '.', ':', '=', '?', ')']) || t.starts_with("where") || t.starts_with("throws");
+        let continues =
+            t.starts_with(['{', '.', ':', '=', '?', ')']) || t.starts_with("where") || t.starts_with("throws");
         if !continues && !t.is_empty() && indent(next) <= indent(lines[start]) {
             return n;
         }
@@ -251,7 +323,10 @@ fn scan(path: &Path, rel: &str, buf: &[u8], symbol: &str, owner: Option<&str>, o
     if let Some(o) = owner {
         score += if find_word(text, o).is_some() { 2 } else { -4 };
     }
-    if path.file_stem().is_some_and(|s| s.to_string_lossy() == symbol || owner.is_some_and(|o| s.to_string_lossy() == o)) {
+    if path
+        .file_stem()
+        .is_some_and(|s| s.to_string_lossy() == symbol || owner.is_some_and(|o| s.to_string_lossy() == o))
+    {
         score += 2;
     }
     if crate::search::is_test_path(rel) {
@@ -290,7 +365,11 @@ pub fn definition(root: &Path, symbol: &str, deadline: Instant) -> Result<String
     let mut defs: Vec<Def> = if let Some(ix) = Index::covering(root) {
         let (paths, total) = ix.files_with_symbol(name, 4000);
         if total > paths.len() {
-            let _ = writeln!(note, "note: checked {} of {total} files that use this name. Pass a narrower root.", paths.len());
+            let _ = writeln!(
+                note,
+                "note: checked {} of {total} files that use this name. Pass a narrower root.",
+                paths.len()
+            );
         }
         note.push_str(&ix.age_note());
         let (parts, late) = crate::search::each_path(&paths, deadline, new, visit);
@@ -321,15 +400,13 @@ pub fn definition(root: &Path, symbol: &str, deadline: Instant) -> Result<String
     }
     let end = body_end(&lines, best.line);
     let mut out = format!("{note}{}:{}-{}\n", rel(&best.path), best.line + 1, end + 1);
-    let mut shown = 0;
-    for line in &lines[best.line..=end] {
+    for (shown, line) in lines[best.line..=end].iter().enumerate() {
         if shown == MAX_BODY_LINES || out.len() > MAX_BODY_BYTES {
             let _ = writeln!(out, "[{} more lines]", end + 1 - best.line - shown);
             break;
         }
         out.push_str(clip(line, MAX_LINE));
         out.push('\n');
-        shown += 1;
     }
     if defs.len() > 1 {
         out.push_str("also:");

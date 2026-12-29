@@ -10,18 +10,90 @@ use std::time::Instant;
 pub const MAX_FILE: u64 = 1 << 20;
 
 const SKIP_DIRS: &[&str] = &[
-    ".git", ".repo", ".hg", ".svn", ".jj", ".zvec-grep", ".gradle", ".idea", ".kotlin", ".venv", ".cache", ".next",
-    "node_modules", "__pycache__",
+    ".git",
+    ".repo",
+    ".hg",
+    ".svn",
+    ".jj",
+    ".zvec-grep",
+    ".gradle",
+    ".idea",
+    ".kotlin",
+    ".venv",
+    ".cache",
+    ".next",
+    "node_modules",
+    "__pycache__",
 ];
 const SKIP_FILES: &[&str] = &[
-    "Cargo.lock", "package-lock.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock", "go.sum", "poetry.lock", "uv.lock",
-    "composer.lock", "Gemfile.lock", "flake.lock",
+    "Cargo.lock",
+    "package-lock.json",
+    "pnpm-lock.yaml",
+    "yarn.lock",
+    "bun.lock",
+    "go.sum",
+    "poetry.lock",
+    "uv.lock",
+    "composer.lock",
+    "Gemfile.lock",
+    "flake.lock",
 ];
 const SKIP_EXTS: &[&str] = &[
-    "png", "jpg", "jpeg", "gif", "webp", "avif", "ico", "bmp", "svg", "pdf", "mp3", "mp4", "mkv", "ogg", "opus", "wav",
-    "flac", "webm", "zip", "gz", "xz", "zst", "bz2", "7z", "tar", "jar", "apk", "aar", "apex", "dex", "class", "o",
-    "a", "so", "dll", "exe", "dylib", "rlib", "rmeta", "bin", "img", "dat", "db", "sqlite", "woff", "woff2", "ttf",
-    "otf", "eot", "pyc", "wasm", "map", "pb", "onnx", "safetensors",
+    "png",
+    "jpg",
+    "jpeg",
+    "gif",
+    "webp",
+    "avif",
+    "ico",
+    "bmp",
+    "svg",
+    "pdf",
+    "mp3",
+    "mp4",
+    "mkv",
+    "ogg",
+    "opus",
+    "wav",
+    "flac",
+    "webm",
+    "zip",
+    "gz",
+    "xz",
+    "zst",
+    "bz2",
+    "7z",
+    "tar",
+    "jar",
+    "apk",
+    "aar",
+    "apex",
+    "dex",
+    "class",
+    "o",
+    "a",
+    "so",
+    "dll",
+    "exe",
+    "dylib",
+    "rlib",
+    "rmeta",
+    "bin",
+    "img",
+    "dat",
+    "db",
+    "sqlite",
+    "woff",
+    "woff2",
+    "ttf",
+    "otf",
+    "eot",
+    "pyc",
+    "wasm",
+    "map",
+    "pb",
+    "onnx",
+    "safetensors",
 ];
 
 pub fn threads() -> usize {
@@ -31,7 +103,9 @@ pub fn threads() -> usize {
 fn wanted(e: &DirEntry) -> bool {
     let name = e.file_name().to_string_lossy();
     if e.file_type().is_some_and(|t| t.is_dir()) {
-        return e.depth() == 0 || !SKIP_DIRS.contains(&&*name);
+        // AOSP has no top-level .gitignore to exclude its build output.
+        let aosp_out = name == "out" && e.path().parent().is_some_and(|p| p.join(".repo").exists());
+        return e.depth() == 0 || !(aosp_out || SKIP_DIRS.contains(&&*name));
     }
     if SKIP_FILES.contains(&&*name) {
         return false;
@@ -64,13 +138,8 @@ pub fn walk<T: Send>(
     }
     let done = Mutex::new(Vec::new());
     let late = AtomicBool::new(false);
-    WalkBuilder::new(root)
-        .hidden(false)
-        .require_git(false)
-        .threads(threads)
-        .filter_entry(wanted)
-        .build_parallel()
-        .run(|| {
+    WalkBuilder::new(root).hidden(false).require_git(false).threads(threads).filter_entry(wanted).build_parallel().run(
+        || {
             let mut local = Local { value: Some(new()), done: &done };
             let (late, visit) = (&late, &visit);
             Box::new(move |entry| {
@@ -86,7 +155,8 @@ pub fn walk<T: Send>(
                 }
                 WalkState::Continue
             })
-        });
+        },
+    );
     (done.into_inner().unwrap_or_default(), late.into_inner())
 }
 

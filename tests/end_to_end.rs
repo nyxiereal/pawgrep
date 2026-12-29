@@ -1,0 +1,192 @@
+//! Runs the real binary, because the socket, the index files and the MCP relay only matter end to end.
+use serde_json::{Value, json};
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+struct Env {
+    dir: tempfile::TempDir,
+}
+
+impl Env {
+    fn new() -> Self {
+        let e = Self { dir: tempfile::tempdir().unwrap() };
+        e.write("src/player.rs", "use std::io;\n\npub struct Player;\n\nimpl Player {\n    pub fn resume_playback(&self) -> u32 {\n        restore_queue_position()\n    }\n}\n");
+        e.write("src/net.rs", "pub fn open_socket() {\n    // connects to the server\n}\n");
+        e.write("ignored/copy.rs", "pub fn resume_playback() {}\n");
+        e.write(".gitignore", "ignored/\n");
+        e
+    }
+    fn root(&self) -> PathBuf {
+        self.dir.path().join("tree")
+    }
+    fn write(&self, rel: &str, text: &str) {
+        let p = self.root().join(rel);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, text).unwrap();
+    }
+    fn cmd(&self, args: &[&str]) -> Command {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_pawgrep"));
+        c.args(args)
+            .current_dir(self.root())
+            .env("PAWGREP_DATA", self.dir.path().join("data"))
+            .env("PAWGREP_SOCKET", self.dir.path().join("sock"));
+        c
+    }
+    fn run(&self, args: &[&str]) -> (bool, String) {
+        let o = self.cmd(args).output().unwrap();
+        (o.status.success(), String::from_utf8_lossy(&o.stdout).into_owned() + &String::from_utf8_lossy(&o.stderr))
+    }
+    fn ok(&self, args: &[&str]) -> String {
+        let (ok, out) = self.run(args);
+        assert!(ok, "{args:?}: {out}");
+        out
+    }
+    /// Enough files that the index is used instead of a live scan.
+    fn fill(&self) {
+        for i in 0..20_100 {
+            let d = self.root().join(format!("gen/{}", i / 500));
+            if i % 500 == 0 {
+                fs::create_dir_all(&d).unwrap();
+            }
+            fs::write(d.join(format!("f{i}.txt")), format!("filler number{i} playback\n")).unwrap();
+        }
+    }
+    fn daemon(&self) -> Daemon {
+        let child = self.cmd(&["daemon"]).stderr(Stdio::null()).spawn().unwrap();
+        let t = Instant::now();
+        while std::os::unix::net::UnixStream::connect(self.dir.path().join("sock")).is_err() {
+            assert!(t.elapsed() < Duration::from_secs(5), "daemon did not start");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        Daemon(child)
+    }
+}
+
+struct Daemon(Child);
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn index_files(p: &Path) -> Vec<PathBuf> {
+    fs::read_dir(p).unwrap().flat_map(|d| fs::read_dir(d.unwrap().path()).unwrap()).map(|f| f.unwrap().path()).collect()
+}
+
+#[test]
+fn live_search_sees_edits_at_once() {
+    let e = Env::new();
+    let out = e.ok(&["resuming", "playback"]);
+    assert!(out.starts_with("src/player.rs:6-6 pub fn resume_playback(&self) -> u32"), "{out}");
+    assert!(!out.contains("ignored/"), "{out}");
+    e.write("src/new.rs", "fn brand_new_feature() {}\n");
+    assert!(e.ok(&["brand", "new", "feature"]).starts_with("src/new.rs:1-1"));
+    assert_eq!(e.ok(&["zzzunknownzzz"]).trim(), "no matches");
+    assert!(!e.dir.path().join("data").exists(), "a live search must not write");
+}
+
+#[test]
+fn definition_prints_the_body() {
+    let e = Env::new();
+    let out = e.ok(&["def", "Player.resume_playback"]);
+    assert_eq!(
+        out,
+        "src/player.rs:6-8\n    pub fn resume_playback(&self) -> u32 {\n        restore_queue_position()\n    }\n"
+    );
+    assert!(e.ok(&["def", "missing_symbol"]).contains("no definition"));
+    assert!(!e.run(&["def", "two words"]).0);
+}
+
+#[test]
+fn refuses_broad_and_missing_roots() {
+    let e = Env::new();
+    let (ok, out) = e.run(&["-C", "/", "x1"]);
+    assert!(!ok && out.contains("too broad"), "{out}");
+    assert!(!e.run(&["-C", "/nonexistent-dir", "query"]).0);
+    assert!(!e.run(&["index", "/"]).0);
+}
+
+#[test]
+fn index_follows_edits_and_survives_damage() {
+    let e = Env::new();
+    e.fill();
+    assert!(e.ok(&["index"]).starts_with("built"));
+    assert!(e.ok(&["resume", "playback"]).contains("src/player.rs:6-6"));
+    assert!(e.ok(&["def", "open_socket"]).starts_with("src/net.rs:1-3"));
+
+    e.write("src/net.rs", "pub fn renamed_connector() {}\n");
+    e.write("src/added.rs", "pub fn added_later() {}\n");
+    fs::remove_file(e.root().join("src/player.rs")).unwrap();
+    let out = e.ok(&["index"]);
+    assert!(out.starts_with("refreshed") && out.contains(" 2 indexed, 2 replaced or removed"), "{out}");
+    assert!(e.ok(&["def", "renamed_connector"]).starts_with("src/net.rs:1-1"));
+    assert!(e.ok(&["added", "later"]).starts_with("src/added.rs:1-1"));
+    assert!(e.ok(&["def", "open_socket"]).contains("no definition"));
+    assert!(e.ok(&["resume", "playback"]).lines().all(|l| !l.starts_with("src/player.rs")));
+
+    // A search below an indexed root only returns files below it, relative to it.
+    assert!(e.ok(&["-C", "src", "added", "later"]).starts_with("added.rs:1-1"));
+
+    let files = index_files(&e.dir.path().join("data"));
+    assert!(files.iter().all(|f| f.extension().is_none_or(|x| x != "tmp")), "{files:?}");
+    for f in files.iter().filter(|f| f.extension().is_some_and(|x| x == "idx")) {
+        let b = fs::read(f).unwrap();
+        fs::write(f, &b[..b.len() / 2]).unwrap();
+    }
+    assert!(e.ok(&["added", "later"]).starts_with("src/added.rs:1-1"), "a cut-off index must fall back to a live scan");
+    assert!(e.ok(&["index"]).starts_with("built"));
+    e.ok(&["index", "--drop"]);
+    assert!(e.ok(&["index", "--drop"]).contains("no index"));
+}
+
+#[test]
+fn mcp_relay_works_with_and_without_a_daemon() {
+    let e = Env::new();
+    for with_daemon in [false, true] {
+        let _daemon = with_daemon.then(|| e.daemon());
+        let mut p = e.cmd(&["mcp"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        let (mut stdin, mut out) = (p.stdin.take().unwrap(), BufReader::new(p.stdout.take().unwrap()));
+        let mut ask = |m: Value| -> Value {
+            writeln!(stdin, "{m}").unwrap();
+            let mut l = String::new();
+            out.read_line(&mut l).unwrap();
+            serde_json::from_str(&l).unwrap()
+        };
+        let r = ask(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}));
+        assert_eq!(r["result"]["protocolVersion"], "2025-03-26");
+        let r = ask(json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}));
+        assert_eq!(r["result"]["tools"].as_array().unwrap().len(), 2);
+        assert!(r["result"].to_string().len() < 1200, "tool definitions are paid for in every session");
+        let r = ask(
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"search","arguments":{"query":"resume playback"}}}),
+        );
+        assert_eq!(r["result"]["isError"], false);
+        assert!(r["result"]["content"][0]["text"].as_str().unwrap().starts_with("src/player.rs:6-6"));
+        let r = ask(json!({"jsonrpc":"2.0","id":"x","method":"tools/call","params":{"name":"search","arguments":{}}}));
+        assert_eq!((&r["id"], &r["result"]["isError"]), (&json!("x"), &json!(true)));
+        assert_eq!(ask(json!({"jsonrpc":"2.0","id":4,"method":"nope"}))["error"]["code"], -32601);
+        drop(ask);
+        drop(stdin);
+        assert!(p.wait().unwrap().success());
+    }
+}
+
+#[test]
+fn daemon_survives_bad_clients() {
+    let e = Env::new();
+    let _d = e.daemon();
+    let connect = || std::os::unix::net::UnixStream::connect(e.dir.path().join("sock")).unwrap();
+    connect().write_all(b"not json\n").unwrap();
+    connect().write_all(&vec![b'a'; 200_000]).ok();
+    let root = e.root();
+    writeln!(connect(), "{}", json!({"tool":"search","args":{"query":"playback"},"cwd":root})).unwrap();
+    std::thread::scope(|s| {
+        for _ in 0..12 {
+            s.spawn(|| assert!(e.ok(&["resume", "playback"]).starts_with("src/player.rs")));
+        }
+    });
+}

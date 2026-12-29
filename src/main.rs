@@ -20,10 +20,14 @@ const SOCKET: &str = include_str!("../systemd/pawgrep.socket");
 
 fn setup() -> Result<(), String> {
     let home = std::env::var_os("HOME").ok_or("HOME is not set")?;
-    let config = std::env::var_os("XDG_CONFIG_HOME").map_or_else(|| PathBuf::from(&home).join(".config"), PathBuf::from);
+    let config =
+        std::env::var_os("XDG_CONFIG_HOME").map_or_else(|| PathBuf::from(&home).join(".config"), PathBuf::from);
     let dir = config.join("systemd/user");
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let exe = exe.to_str().filter(|e| !e.contains(['"', '\\', '%', '$', '\n'])).ok_or("the path of this binary cannot be used in a unit file")?;
+    let exe = exe
+        .to_str()
+        .filter(|e| !e.contains(['"', '\\', '%', '$', '\n']))
+        .ok_or("the path of this binary cannot be used in a unit file")?;
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     for (name, text) in [("pawgrep.service", SERVICE.replace("@EXE@", exe)), ("pawgrep.socket", SOCKET.to_string())] {
         std::fs::write(dir.join(name), text).map_err(|e| format!("{name}: {e}"))?;
@@ -60,7 +64,11 @@ fn index_command(args: &[String]) -> Result<(), String> {
     let kind = if r.full { "built" } else { "refreshed" };
     println!(
         "{kind} in {secs:.1}s: {} files, {} indexed, {} replaced or removed, {:.1} MB written, {:.1} MB on disk",
-        r.files, r.changed, r.removed, mb(r.written), mb(r.size)
+        r.files,
+        r.changed,
+        r.removed,
+        mb(r.written),
+        mb(r.size)
     );
     Ok(())
 }

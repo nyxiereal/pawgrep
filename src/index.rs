@@ -145,7 +145,7 @@ impl Segment {
     }
 
     fn tombs(&self) -> Vec<u32> {
-        self.section(TOMBS).chunks_exact(4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect()
+        self.section(TOMBS).as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)).collect()
     }
 
     /// File ids for a term, in ascending order.
@@ -268,7 +268,13 @@ impl Run {
     }
 }
 
-fn spill(dir: &Path, buf: &mut Vec<u64>, runs: &Mutex<Vec<PathBuf>>, serial: &AtomicU64, written: &AtomicU64) -> io::Result<()> {
+fn spill(
+    dir: &Path,
+    buf: &mut Vec<u64>,
+    runs: &Mutex<Vec<PathBuf>>,
+    serial: &AtomicU64,
+    written: &AtomicU64,
+) -> io::Result<()> {
     if buf.is_empty() {
         return Ok(());
     }
@@ -437,7 +443,8 @@ fn data_dir() -> PathBuf {
         return d.into();
     }
     let base = std::env::var_os("XDG_DATA_HOME").filter(|d| !d.is_empty()).map(PathBuf::from);
-    base.unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/share")).join("pawgrep")
+    base.unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/share"))
+        .join("pawgrep")
 }
 
 fn dir_for(root: &Path) -> PathBuf {
@@ -501,11 +508,13 @@ pub fn build(root: &Path, force: bool) -> io::Result<Report> {
         }
     }
     if report.full {
-        let id = u64::from(std::process::id()) << 40 ^ SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64);
+        let id = u64::from(std::process::id()) << 40
+            ^ SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64);
         report.written = write_segment(root, &dir, "base.idx", &l, &[], id)?;
         let _ = fs::remove_file(dir.join("delta.idx"));
     }
-    report.size = ["base.idx", "delta.idx"].iter().filter_map(|n| fs::metadata(dir.join(n)).ok()).map(|m| m.len()).sum();
+    report.size =
+        ["base.idx", "delta.idx"].iter().filter_map(|n| fs::metadata(dir.join(n)).ok()).map(|m| m.len()).sum();
     Ok(report)
 }
 
@@ -581,7 +590,9 @@ impl Index {
             let lists: Vec<_> = segments
                 .iter()
                 .zip(&ranges)
-                .map(|((s, _), &r)| [(CONTENT, 1.0), (PATH, 1.2)].map(|(ns, w)| (clip(s.postings(hash(ns, &term.text)), r), w)))
+                .map(|((s, _), &r)| {
+                    [(CONTENT, 1.0), (PATH, 1.2)].map(|(ns, w)| (clip(s.postings(hash(ns, &term.text)), r), w))
+                })
                 .collect();
             df[t] = lists.iter().map(|l| l[0].0.len()).sum();
             for ((list, scores), r) in lists.iter().zip(&mut scores).zip(&ranges) {

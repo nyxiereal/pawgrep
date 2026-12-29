@@ -11,6 +11,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Instant;
 
 const CANDIDATES: usize = 60;
+/// Files read per query on an indexed tree. The index knows which words a file has, not how often.
+const INDEXED_READS: usize = 1500;
 const WINDOW: usize = 30;
 const MAX_OUTPUT: usize = 1600;
 pub const DEFAULT_LIMIT: usize = 5;
@@ -59,8 +61,9 @@ impl Matcher {
 
 pub fn is_test_path(rel: &str) -> bool {
     let l = rel.to_ascii_lowercase();
-    l.split('/').any(|p| matches!(p, "test" | "tests" | "testing" | "spec" | "__tests__" | "testdata" | "fixtures" | "androidtest"))
-        || ["_test.", ".test.", "test.java", "test.kt", "tests.kt", ".spec."].iter().any(|s| l.contains(s))
+    l.split('/').any(|p| {
+        matches!(p, "test" | "tests" | "testing" | "spec" | "__tests__" | "testdata" | "fixtures" | "androidtest")
+    }) || ["_test.", ".test.", "test.java", "test.kt", "tests.kt", ".spec."].iter().any(|s| l.contains(s))
 }
 
 /// Files that repeat common words without explaining code rank lower.
@@ -76,7 +79,10 @@ pub fn path_weight(rel: &str, wants_tests: bool) -> f32 {
         w *= 0.5;
     }
     match name.rsplit_once('.').map(|x| x.1) {
-        Some("json" | "jsonl" | "csv" | "tsv" | "xml" | "po" | "pot" | "xlf" | "lsdump" | "txt" | "log" | "patch" | "diff" | "html" | "css") => w * 0.65,
+        Some(
+            "json" | "jsonl" | "csv" | "tsv" | "xml" | "po" | "pot" | "xlf" | "lsdump" | "txt" | "log" | "patch"
+            | "diff" | "html" | "css",
+        ) => w * 0.65,
         _ => w,
     }
 }
@@ -164,7 +170,7 @@ pub fn search(root: &Path, query: &str, limit: usize, deadline: Instant) -> Resu
     let new = || (Vec::new(), Vec::new(), (0, 0));
 
     let (parts, late, stats) = if let Some(ix) = Index::covering(root) {
-        let (paths, df, total) = ix.candidates(&m.terms, 400);
+        let (paths, df, total) = ix.candidates(&m.terms, INDEXED_READS);
         note.push_str(&ix.age_note());
         let (parts, late) = each_path(&paths, deadline, new, visit);
         (parts, late, Some((df, total)))
@@ -245,6 +251,12 @@ pub fn search(root: &Path, query: &str, limit: usize, deadline: Instant) -> Resu
     Ok(Found { places, note })
 }
 
+/// Imports repeat the names used below them and say nothing about where the work happens.
+fn is_import(line: &str) -> bool {
+    let l = line.trim_start();
+    ["import ", "from ", "use ", "pub use ", "using ", "package ", "#include"].iter().any(|k| l.starts_with(k))
+}
+
 /// The window of lines that covers the most query weight.
 fn passage(m: &Matcher, idf: &[f32], text: &str) -> Place {
     let lines: Vec<&str> = text.lines().collect();
@@ -254,7 +266,7 @@ fn passage(m: &Matcher, idf: &[f32], text: &str) -> Place {
     let mut hits: Vec<(usize, usize)> = Vec::new();
     m.each(text.as_bytes(), |at, t| {
         let line = starts.partition_point(|&s| s <= at).saturating_sub(1);
-        if hits.last() != Some(&(line, t)) {
+        if !is_import(lines[line]) && hits.last() != Some(&(line, t)) {
             hits.push((line, t));
         }
     });
@@ -290,7 +302,14 @@ fn passage(m: &Matcher, idf: &[f32], text: &str) -> Place {
             (best, span) = (s, (lo, hi));
         }
     }
-    let empty = Place { rel: String::new(), start: 1, end: lines.len().clamp(1, WINDOW), label: None, lines: Vec::new(), score: 0.0 };
+    let empty = Place {
+        rel: String::new(),
+        start: 1,
+        end: lines.len().clamp(1, WINDOW),
+        label: None,
+        lines: Vec::new(),
+        score: 0.0,
+    };
     if hits.is_empty() {
         return empty;
     }

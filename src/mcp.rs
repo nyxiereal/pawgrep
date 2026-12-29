@@ -37,23 +37,27 @@ pub fn handle(msg: &Value, cwd: &Path) -> Option<Value> {
     // A reply to a request this server never sends.
     let method = msg.get("method")?.as_str()?;
     let params = &msg["params"];
-    Some(respond(id, match method {
-        "initialize" => Ok(json!({
-            "protocolVersion": params["protocolVersion"].as_str().unwrap_or("2025-06-18"),
-            "capabilities": {"tools": {}},
-            "serverInfo": {"name": "pawgrep", "version": env!("CARGO_PKG_VERSION")},
-        })),
-        "ping" => Ok(json!({})),
-        "tools/list" => Ok(json!({"tools": tools()})),
-        "tools/call" => {
-            let (text, failed) = match daemon::call(params["name"].as_str().unwrap_or(""), &params["arguments"], cwd) {
-                Ok(t) => (t, false),
-                Err(e) => (e, true),
-            };
-            Ok(json!({"content": [{"type": "text", "text": text}], "isError": failed}))
-        }
-        _ => Err((-32601, format!("unknown method {method}"))),
-    }))
+    Some(respond(
+        id,
+        match method {
+            "initialize" => Ok(json!({
+                "protocolVersion": params["protocolVersion"].as_str().unwrap_or("2025-06-18"),
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "pawgrep", "version": env!("CARGO_PKG_VERSION")},
+            })),
+            "ping" => Ok(json!({})),
+            "tools/list" => Ok(json!({"tools": tools()})),
+            "tools/call" => {
+                let (text, failed) =
+                    match daemon::call(params["name"].as_str().unwrap_or(""), &params["arguments"], cwd) {
+                        Ok(t) => (t, false),
+                        Err(e) => (e, true),
+                    };
+                Ok(json!({"content": [{"type": "text", "text": text}], "isError": failed}))
+            }
+            _ => Err((-32601, format!("unknown method {method}"))),
+        },
+    ))
 }
 
 pub fn serve() -> io::Result<()> {

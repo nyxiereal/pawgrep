@@ -139,7 +139,10 @@ mod tests {
 
     #[test]
     fn splits_identifiers() {
-        assert_eq!(all("HTTPServer use_adpf_hint"), ["http", "serv", "httpserver", "use", "adpf", "hint", "use_adpf_hint"]);
+        assert_eq!(
+            all("HTTPServer use_adpf_hint"),
+            ["http", "serv", "httpserver", "use", "adpf", "hint", "use_adpf_hint"]
+        );
         assert_eq!(all("sha256 żółw"), ["sha256", "żółw"]);
     }
 
@@ -154,7 +157,8 @@ mod tests {
 
     #[test]
     fn query_drops_stop_words_and_repeats() {
-        let t: Vec<_> = query_terms("where is the stream resolved in StreamResolver").into_iter().map(|t| t.text).collect();
+        let t: Vec<_> =
+            query_terms("where is the stream resolved in StreamResolver").into_iter().map(|t| t.text).collect();
         assert_eq!(t, ["stream", "resolv", "streamresolver"]);
     }
 }

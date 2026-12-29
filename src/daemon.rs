@@ -34,7 +34,8 @@ pub fn run(tool: &str, args: &Value, cwd: &Path) -> Result<String, String> {
             let query = need("query")?;
             let root = files::resolve_root(text("root"), cwd)?;
             let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(search::DEFAULT_LIMIT as u64);
-            search::search(&root, query, limit.min(search::MAX_LIMIT as u64) as usize, deadline).map(|f| search::render(&f))
+            search::search(&root, query, limit.min(search::MAX_LIMIT as u64) as usize, deadline)
+                .map(|f| search::render(&f))
         }
         "definition" => {
             let symbol = need("symbol")?;
@@ -97,7 +98,8 @@ fn answer(shared: &Shared, stream: &UnixStream) -> io::Result<()> {
             let _slot = Slot(shared);
             let cwd = PathBuf::from(req["cwd"].as_str().unwrap_or("/"));
             let tool = req["tool"].as_str().unwrap_or("").to_string();
-            std::panic::catch_unwind(|| run(&tool, &req["args"], &cwd)).unwrap_or_else(|_| Err("internal error, see the pawgrep journal".into()))
+            std::panic::catch_unwind(|| run(&tool, &req["args"], &cwd))
+                .unwrap_or_else(|_| Err("internal error, see the pawgrep journal".into()))
         }
         Err(e) => Err(format!("bad request: {e}")),
     };
