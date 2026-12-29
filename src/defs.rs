@@ -3,6 +3,7 @@ use crate::files::{self, read_text};
 use crate::index::Index;
 use crate::mask::{Family, STRING_LINE, family, mask};
 use crate::text::is_word;
+use memchr::memmem::Finder;
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -477,10 +478,11 @@ pub fn enclosing(lines: &[&str], at: usize, fam: Family) -> Option<usize> {
 }
 
 fn find_words<'a>(hay: &'a str, word: &'a str) -> impl Iterator<Item = usize> + 'a {
-    let b = hay.as_bytes();
-    hay.match_indices(word)
-        .map(|(i, _)| i)
-        .filter(move |&i| (i == 0 || !is_word(b[i - 1])) && b.get(i + word.len()).is_none_or(|&c| !is_word(c)))
+    hay.match_indices(word).map(|(i, _)| i).filter(move |&i| whole_word(hay.as_bytes(), i, word.len()))
+}
+
+fn whole_word(b: &[u8], i: usize, len: usize) -> bool {
+    (i == 0 || !is_word(b[i - 1])) && b.get(i + len).is_none_or(|&c| !is_word(c))
 }
 
 fn indent(line: &str) -> usize {
@@ -669,10 +671,17 @@ struct Def {
     owned: bool,
 }
 
-fn scan(path: &Path, rel: &str, buf: &[u8], symbol: &str, owner: Option<&str>, out: &mut Vec<Def>) {
-    // Lossy conversion can introduce a replacement character, but no other symbol bytes.
-    let finder = memchr::memmem::Finder::new(symbol);
-    if !symbol.contains('\u{fffd}') && finder.find(buf).is_none() {
+fn scan(
+    path: &Path,
+    rel: &str,
+    buf: &[u8],
+    symbol: &str,
+    finder: &Finder<'_>,
+    owner: Option<&str>,
+    out: &mut Vec<Def>,
+) {
+    // Masking leaves words intact or hides them entirely. Only lossy UTF-8 can introduce a new word.
+    if !symbol.contains('\u{fffd}') && !finder.find_iter(buf).any(|i| whole_word(buf, i, symbol.len())) {
         return;
     }
     let text = crate::text::source(buf);
@@ -728,10 +737,12 @@ fn scan(path: &Path, rel: &str, buf: &[u8], symbol: &str, owner: Option<&str>, o
         if fam == Family::Go && !line.is_empty() && !indented {
             go_block = ["const (", "var (", "type ("].iter().any(|k| line.starts_with(k));
         }
-        if line.len() > 2000 || imports[n] || finder.find(line.as_bytes()).is_none() {
+        if line.len() > 2000 || imports[n] {
             continue;
         }
-        let best = find_words(line, symbol)
+        let best = finder
+            .find_iter(line.as_bytes())
+            .filter(|&i| whole_word(line.as_bytes(), i, symbol.len()))
             .take(MAX_USES_PER_LINE)
             .map(|at| {
                 let end = at + symbol.len();
@@ -890,10 +901,11 @@ pub fn definition(root: &Path, symbol: &str, deadline: Instant) -> Result<String
         return Err("symbol must be one identifier, such as `parse` or `Parser.parse`".into());
     }
     let mut note = String::new();
+    let finder = Finder::new(name);
     let visit = |(buf, defs): &mut (Vec<u8>, Vec<Def>), path: &Path| {
         if read_text(path, buf) {
             let rel = path.strip_prefix(root).unwrap_or(path).to_string_lossy();
-            scan(path, &rel, buf, name, owner, defs);
+            scan(path, &rel, buf, name, &finder, owner, defs);
         }
     };
     let new = || (Vec::new(), Vec::new());
@@ -1073,11 +1085,24 @@ mod tests {
     }
 
     #[test]
+    fn prefilter_keeps_complete_words_and_lossy_names() {
+        for (src, name) in [
+            (b"fn preparse() {}\nfn parse_more() {}\nfn parse() {}".as_slice(), "parse"),
+            (b"fn bad_\xff() {}", "bad_�"),
+        ] {
+            let mut defs = Vec::new();
+            scan(Path::new("x.rs"), "x.rs", src, name, &Finder::new(name), None, &mut defs);
+            assert_eq!(defs.len(), 1);
+            assert_eq!(defs[0].line, src.split(|&b| b == b'\n').count() - 1);
+        }
+    }
+
+    #[test]
     fn go_block_ends_before_a_long_slice() {
         let text = format!("const (\n\tX = 42\n)\nvar data = []int{{\n{}}}\n", "\tX,\n".repeat(250_000));
         let mut defs = Vec::new();
         let start = Instant::now();
-        scan(Path::new("x.go"), "x.go", text.as_bytes(), "X", None, &mut defs);
+        scan(Path::new("x.go"), "x.go", text.as_bytes(), "X", &Finder::new("X"), None, &mut defs);
         assert!(start.elapsed() < std::time::Duration::from_secs(8));
         assert_eq!(defs.len(), 1);
         assert_eq!(defs[0].line, 1);
