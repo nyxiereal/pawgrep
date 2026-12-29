@@ -275,7 +275,7 @@ pub fn def_strength(line: &str, start: usize, end: usize, fam: Family) -> u8 {
         match fam {
             Family::TypeFirst => {
                 // `ready && check(x)` is an expression, and `void * alloc(x)` is not.
-                let expression = trimmed.contains("&&") || trimmed.contains(" ? ");
+                let expression = trimmed.starts_with("&&") || trimmed.contains(" && ") || trimmed.contains(" ? ");
                 let named = trimmed.trim_end().ends_with('~') || words(trimmed).next().is_some();
                 let typed = named
                     && !expression
@@ -1018,6 +1018,7 @@ mod tests {
             ("a.c", "struct foo *bar(int x)", "bar"),
             ("a.c", "static void * alloc_buf(size_t n) {", "alloc_buf"),
             ("a.cc", "int & get_ref(int *p) {", "get_ref"),
+            ("a.cc", "Widget&& take_widget() {", "take_widget"),
             ("a.c", "typedef void (*init_t)(void);", "init_t"),
             ("a.cc", "void Foo::bar(int x) {", "bar"),
             ("a.cc", "Widget::Widget(int x) {", "Widget"),

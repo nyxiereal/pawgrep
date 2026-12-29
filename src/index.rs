@@ -20,7 +20,8 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-const MAGIC: u64 = u64::from_le_bytes(*b"PAWGREP5");
+// Also changes when the rules for which files are read change, because a refresh skips files that look unchanged.
+const MAGIC: u64 = u64::from_le_bytes(*b"PAWGREP6");
 const SLOTS: usize = 14;
 const HEADER: usize = SLOTS * 8;
 const ID_BITS: u32 = 24;
