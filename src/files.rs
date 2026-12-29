@@ -129,8 +129,12 @@ fn wanted(e: &DirEntry, mounts: &[PathBuf]) -> bool {
     memchr::memrchr(b'.', name).is_none_or(|i| !skip_ext(&name[i + 1..]))
 }
 
+pub fn incomplete_walk(e: &std::io::Error) -> bool {
+    !matches!(e.kind(), std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::NotFound)
+}
+
 /// Visit files on several threads. Each thread owns a `T`, and all of them are returned.
-/// The flag is true when the deadline cut the walk short.
+/// The flag marks a timeout, or without a deadline, an I/O error that could hide files.
 pub fn walk<T: Send>(
     root: &Path,
     threads: usize,
@@ -151,6 +155,7 @@ pub fn walk<T: Send>(
     }
     let done = Mutex::new(Vec::new());
     let late = AtomicBool::new(false);
+    let incomplete = AtomicBool::new(false);
     // Another disk mounted inside a project is not part of it.
     let mounts = mounts_below(root);
     WalkBuilder::new(root)
@@ -161,11 +166,20 @@ pub fn walk<T: Send>(
         .build_parallel()
         .run(|| {
             let mut local = Local { value: Some(new()), done: &done };
-            let (late, visit) = (&late, &visit);
+            let (late, visit, incomplete) = (&late, &visit, &incomplete);
             Box::new(move |entry| {
                 if late.load(Ordering::Relaxed) || deadline.is_some_and(|d| Instant::now() > d) {
                     late.store(true, Ordering::Relaxed);
                     return WalkState::Quit;
+                }
+                if deadline.is_none() {
+                    let err = match &entry {
+                        Ok(e) => e.error(),
+                        Err(e) => Some(e),
+                    };
+                    if err.and_then(ignore::Error::io_error).is_some_and(incomplete_walk) {
+                        incomplete.store(true, Ordering::Relaxed);
+                    }
                 }
                 if let Ok(e) = entry
                     && e.file_type().is_some_and(|t| t.is_file())
@@ -176,7 +190,7 @@ pub fn walk<T: Send>(
                 WalkState::Continue
             })
         });
-    (done.into_inner().unwrap_or_default(), late.into_inner())
+    (done.into_inner().unwrap_or_default(), late.into_inner() || incomplete.into_inner())
 }
 
 /// Read a text file into `buf`. False for binaries, minified bundles, large and unreadable files.

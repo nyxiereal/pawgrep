@@ -571,3 +571,17 @@ fn daemon_restarts_once_per_upgrade_and_never_for_other_copies() {
     assert!(e.ok(&["resume", "playback"]).starts_with("src/player.rs"));
     assert_eq!(starts(), 2);
 }
+
+#[test]
+fn refresh_skips_unreadable_directories() {
+    use std::os::unix::fs::PermissionsExt;
+    let e = Env::new();
+    let dir = e.root().join("src");
+    let perms = fs::metadata(&dir).unwrap().permissions();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::read_dir(&dir).is_err() {
+        assert!(e.ok(&["index"]).starts_with("built"));
+        assert!(e.ok(&["index"]).starts_with("refreshed"));
+    }
+    fs::set_permissions(dir, perms).unwrap();
+}

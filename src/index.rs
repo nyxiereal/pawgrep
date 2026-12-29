@@ -298,6 +298,7 @@ fn too_many() -> io::Error {
 struct Batch {
     pending: Vec<(PathBuf, Meta)>,
     sorted: Listed,
+    incomplete: bool,
 }
 
 impl Batch {
@@ -316,9 +317,16 @@ impl Batch {
 }
 
 /// Each worker sorts batches of paths as it walks the tree.
-fn list(root: &Path) -> io::Result<Vec<Listed>> {
-    let (batches, _) = files::walk(root, files::threads(), None, Batch::default, |batch, p| {
-        let (Ok(rel), Ok(m)) = (p.strip_prefix(root), p.symlink_metadata()) else { return };
+fn list(root: &Path) -> io::Result<(Vec<Listed>, bool)> {
+    let (batches, mut incomplete) = files::walk(root, files::threads(), None, Batch::default, |batch, p| {
+        let Ok(rel) = p.strip_prefix(root) else { return };
+        let m = match p.symlink_metadata() {
+            Ok(m) => m,
+            Err(e) => {
+                batch.incomplete |= files::incomplete_walk(&e);
+                return;
+            }
+        };
         // The change time also moves when a tool restores an old modification time.
         let ctime = (m.ctime() as u64).wrapping_mul(1_000_000_000).wrapping_add(m.ctime_nsec() as u64);
         batch.pending.push((rel.to_owned(), Meta { ctime, size: m.size().min(u64::from(u32::MAX)) as u32 }));
@@ -329,6 +337,7 @@ fn list(root: &Path) -> io::Result<Vec<Listed>> {
     let parts: Vec<_> = batches
         .into_iter()
         .map(|mut batch| {
+            incomplete |= batch.incomplete;
             batch.finish();
             batch.sorted
         })
@@ -337,7 +346,7 @@ fn list(root: &Path) -> io::Result<Vec<Listed>> {
     if n >= 1 << ID_BITS {
         return Err(too_many());
     }
-    Ok(parts)
+    Ok((parts, incomplete))
 }
 
 /// Merge the sorted batches in byte order so a directory occupies one range of ids.
@@ -810,11 +819,14 @@ fn build_once(root: &Path, force: bool) -> io::Result<Report> {
             fs::remove_file(e.path())?;
         }
     }
-    let mut parts = list(root)?;
+    let (mut parts, incomplete) = list(root)?;
     let files = parts.iter().map(|p| p.files.len()).sum();
     let base = if force { None } else { Segment::open(&dir.join("base.idx"), root) };
     let mut report = Report { files, changed: files, removed: 0, full: true, written: 0, size: 0 };
     if let Some(b) = base {
+        if incomplete {
+            return Err(io::Error::other("could not list all files, keeping the previous index"));
+        }
         let mut fresh = Listed::default();
         let mut tombs = Vec::new();
         let mut id = 0;
