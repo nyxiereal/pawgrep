@@ -38,7 +38,7 @@ impl Matcher {
             .build(terms.iter().map(|t| &t.text))
             .map_err(|e| e.to_string())?;
         // Bound the number of passes over each block for long queries.
-        let finders = if terms.len() <= 12 {
+        let finders = if terms.len() <= 24 {
             terms.iter().map(|t| Finder::new(&t.text).into_owned()).collect()
         } else {
             Vec::new()
@@ -755,6 +755,16 @@ mod tests {
 
     #[test]
     fn block_counts_agree_with_overlapping_matches() {
+        fn check(m: &Matcher, input: &[u8]) {
+            let mut expected = Vec::new();
+            let mut actual = Vec::new();
+            m.each(input, |at, t| expected.push((at, t)));
+            m.occurrences(input, |at, t| actual.push((at, t)));
+            expected.sort_unstable();
+            actual.sort_unstable();
+            assert_eq!(actual, expected);
+        }
+
         let query = format!("HTTPServer resolve żółw fooFoo {}", "x".repeat(MAX_WORD));
         let m = Matcher::new(query_terms(&query)).unwrap();
         assert!(!m.finders.is_empty());
@@ -765,11 +775,34 @@ mod tests {
             );
             input.resize(16_383, b' ');
             input.extend_from_slice(b"resolvers FooFoo foo_foo\xff");
-            let mut expected = [0; MAX_TERMS];
-            let mut actual = [0; MAX_TERMS];
-            m.each(&input, |_, t| expected[t] += 1);
-            m.occurrences(&input, |_, t| actual[t] += 1);
-            assert_eq!(actual, expected, "offset {offset}");
+            check(&m, &input);
+        }
+
+        let mut seed = 42u32;
+        let mut random = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 8) as usize
+        };
+        let words = [" fooFoo ", "id", "HTTPServer", "żółw", "resolving", "foo_foo", "sha256", "HTTP", "\n"];
+        for query in [
+            "fooFoo HTTPServer httpserver resolve id",
+            "fooFoo HTTPServer resolve id żółw foo_foo sha256",
+            "fooFoo HTTPServer resolve id aa bb cc dd ee ff gg hh ii jj kk ll mm nn oo pp qq",
+        ] {
+            let m = Matcher::new(query_terms(query)).unwrap();
+            assert!(!m.finders.is_empty());
+            for _ in 0..32 {
+                let mut input = Vec::new();
+                let len = random() % 24_576;
+                while input.len() < len {
+                    if random() & 1 == 0 {
+                        input.push(random() as u8);
+                    } else {
+                        input.extend_from_slice(words[random() % words.len()].as_bytes());
+                    }
+                }
+                check(&m, &input);
+            }
         }
     }
 
