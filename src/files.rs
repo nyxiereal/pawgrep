@@ -161,6 +161,8 @@ pub fn walk<T: Send>(
     WalkBuilder::new(root)
         .hidden(false)
         .require_git(false)
+        // Git ignores the rules of an outer repository inside a nested one.
+        .parents(!root.join(".git").exists())
         .threads(threads)
         .filter_entry(move |e| wanted(e, &mounts))
         .build_parallel()

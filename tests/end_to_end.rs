@@ -638,3 +638,14 @@ fn drop_respects_the_build_lock() {
     drop(lock);
     assert!(e.ok(&["index", "--drop"]).contains("deleted"));
 }
+
+#[test]
+fn a_nested_repository_does_not_inherit_ignore_rules() {
+    let e = Env::new();
+    e.write(".gitignore", "*.rs\n");
+    e.write("nested/.git/HEAD", "ref: refs/heads/main\n");
+    e.write("nested/lib.rs", "fn quokka() {}");
+    e.write("plain/lib.rs", "fn quokka() {}");
+    assert!(e.ok(&["-C", "nested", "quokka"]).starts_with("lib.rs:1"));
+    assert_eq!(e.ok(&["-C", "plain", "quokka"]).trim(), "no matches");
+}
