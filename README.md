@@ -25,7 +25,7 @@ shared/src/commonMain/kotlin/com/metrolist/shared/playback/SleepTimerController.
 
 ## Install
 
-Linux only. Download a binary from the [releases page](https://github.com/nyxiereal/pawgrep/releases) into `~/.local/bin`, or build it with Rust 1.88 or newer:
+Linux only. Download a binary from the [releases page](https://github.com/nyxiereal/pawgrep/releases) into `~/.local/bin`, or build it with Rust 1.88 or newer. After 0.1.1, the binaries need glibc 2.35 or newer, which Ubuntu 22.04 and Debian 12 have. On older systems and on Alpine, build it yourself.
 
 ```sh
 cargo install --git https://github.com/nyxiereal/pawgrep
@@ -78,7 +78,24 @@ pawgrep skips source files over 16 MB and data files, such as JSON and XML, over
 
 ## Measurements
 
-These compare pawgrep 0.1 with zvec-grep 0.3.1 (Potion Code embeddings, hybrid search) on one desktop with a Ryzen CPU and an NVMe drive. The large tree is an Android 17 checkout.
+### Compared with 0.1.1
+
+Median time of one command with the files already in RAM, on a desktop with a Ryzen CPU. Both versions are glibc builds. Metrolist and GmsCore are scanned live, and the Android tree uses its index.
+
+| Query | Tree | 0.1.1 | Now |
+|---|---|---:|---:|
+| `sleep timer fade out` | Metrolist | 11.9 ms | 10.5 ms |
+| `def SleepTimer` | Metrolist | 8.4 ms | 7.8 ms |
+| `resolve sign in account` | GmsCore | 12.2 ms | 11.5 ms |
+| `camera session capture request` | Android | 21.3 ms | 14.9 ms |
+| `ActivityManagerService` | Android | 27.2 ms | 17.9 ms |
+| `def get` | Android | 816 ms | 78 ms |
+
+Peak RAM for `def get` fell from 162 MB to 47 MB. A full index build of a generated tree with 31,170 files writes 7.7 MB, down from 14.0 MB. A refresh that finds no changes writes no index data.
+
+### Compared with zvec-grep
+
+These were measured with pawgrep 0.1 and have not been repeated since. They compare it with zvec-grep 0.3.1 (Potion Code embeddings, hybrid search) on one desktop with a Ryzen CPU and an NVMe drive. The large tree is an Android 17 checkout.
 
 | Android tree | pawgrep | zvec-grep |
 |---|---:|---:|
