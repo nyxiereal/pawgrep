@@ -32,6 +32,9 @@ pub fn family(path: &str) -> Family {
     }
 }
 
+/// Fills strings that span lines. It counts as whitespace, like the spaces that replace everything else.
+pub const STRING_LINE: u8 = b'\x0c';
+
 /// A copy of `text` with the inside of strings and comments replaced by spaces. Offsets and lines are unchanged.
 pub fn mask(text: &str, path: &str) -> String {
     let fam = family(path);
@@ -93,11 +96,18 @@ pub fn mask(text: &str, path: &str) -> String {
             let e = find(b, i + 3, &[c; 3]).unwrap_or(b.len());
             // The closing quotes may sit left of the code, so they must not look like the end of a block.
             (i + 3, (e + 3).min(b.len()), (e + 3).min(b.len()))
-        } else if c == b'"' && ext == "rs" && raw_hashes(b, i).is_some() {
+        } else if c == b'"' && matches!(ext, "rs" | "calx") && raw_hashes(b, i, ext == "calx").is_some() {
             let mut close = vec![b'"'];
-            close.resize(raw_hashes(b, i).unwrap_or(0) + 1, b'#');
-            let e = find(b, i + 1, &close).unwrap_or(b.len());
-            (i + 1, e, (e + close.len()).min(b.len()))
+            close.resize(raw_hashes(b, i, ext == "calx").unwrap_or(0) + 1, b'#');
+            let mut e = find(b, i + 1, &close).unwrap_or(b.len());
+            // `"#{name}` in Calx is a quote and then an interpolated value.
+            while ext == "calx" && b.get(e + close.len()) == Some(&b'{') {
+                e = find(b, e + close.len(), &close).unwrap_or(b.len());
+            }
+            // As above, but only when the closing mark is on a line of its own.
+            let after = (e + close.len()).min(b.len());
+            let lines = memchr::memchr(b'\n', &b[i..e]).is_some();
+            (i + 1, if lines { after } else { e }, after)
         } else if quote {
             let e = string_end(b, i, ext == "rs" || fam == Family::Shell);
             (i + 1, e, e + 1)
@@ -120,9 +130,12 @@ pub fn mask(text: &str, path: &str) -> String {
         } else {
             (i, i, i + 1)
         };
-        for x in &mut out[from.min(b.len())..to.min(b.len())] {
+        let (from, to) = (from.min(b.len()), to.min(b.len()));
+        // Text in a string over several lines belongs to the definition around it, unlike a comment below it.
+        let string = matches!(c, b'"' | b'\'' | b'`') && memchr::memchr(b'\n', &b[from..to.max(from)]).is_some();
+        for x in &mut out[from..to.max(from)] {
             if *x != b'\n' {
-                *x = b' ';
+                *x = if string { STRING_LINE } else { b' ' };
             }
         }
         i = resume;
@@ -192,9 +205,13 @@ fn find(b: &[u8], from: usize, what: &[u8]) -> Option<usize> {
     b.get(from..)?.windows(what.len()).position(|w| w == what).map(|n| from + n)
 }
 
-fn raw_hashes(b: &[u8], quote: usize) -> Option<usize> {
+/// How many `#` a raw string opens with. Calx leaves out the `r` of Rust.
+fn raw_hashes(b: &[u8], quote: usize, calx: bool) -> Option<usize> {
     let n = b[..quote].iter().rev().take_while(|&&c| c == b'#').count();
-    (b[..quote - n].last() == Some(&b'r')).then_some(n)
+    let before = b[..quote - n].last();
+    // Calx strings hold code, as in `"{if a { "#" } else { "" }}"`, where a `#` follows a quote.
+    let bare = calx && n > 0 && before.is_none_or(|c| c.is_ascii_whitespace() || b"([{,=".contains(c));
+    (before == Some(&b'r') || bare).then_some(n)
 }
 
 fn comment_end(b: &[u8], mut i: usize, nested: bool) -> usize {
@@ -295,7 +312,7 @@ mod tests {
     use super::*;
 
     fn check(path: &str, text: &str, want: &str) {
-        assert_eq!(mask(text, path), want, "{path}: {text}");
+        assert_eq!(mask(text, path).replace(char::from(STRING_LINE), " "), want, "{path}: {text}");
     }
 
     #[test]
@@ -309,6 +326,9 @@ mod tests {
         check("a.kt", "\"\"\"\n\"}\n\"\"\" }", "\"\"\"\n  \n    }");
         check("a.js", "it's {\n'x}'", "it'   \n'  '");
         check("a.md", "it's {", "it's {");
+        let nested = "x = \"{if a { \"#\" } else { \"\" }}\"\nfn f() {\n}";
+        assert!(mask(nested, "a.calx").ends_with("\nfn f() {\n}"));
+        check("a.calx", "#\"{a:\"#{b}\"}\"# {", "#\"          \"# {");
         check("a.ts", "x = /[`/{]+/g; {", "x = /      /g; {");
         check("a.ts", "s.replace(/[\",]/, a) {", "s.replace(/    /, a) {");
         check("a.ts", "a / b / c; {", "a / b / c; {");
