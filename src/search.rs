@@ -522,17 +522,13 @@ fn passage(m: &Matcher, idf: &[f32], text: &str, rel: &str) -> (Vec<Place>, f32)
         let start = code[i].as_ptr() as usize - base;
         text[start..].lines().next().unwrap_or_default()
     };
-    let mut hits = Vec::<(usize, u32)>::new();
-    m.each(text.as_bytes(), |at, t| {
+    // Block matching visits terms out of order. Combine them before scoring lines in source order.
+    let mut by_line = vec![0u32; code.len()];
+    m.occurrences(text.as_bytes(), |at, t| {
         let line = code.partition_point(|l| l.as_ptr() as usize <= base + at) - 1;
-        if let Some((last, terms)) = hits.last_mut()
-            && *last == line
-        {
-            *terms |= 1 << t;
-        } else {
-            hits.push((line, 1 << t));
-        }
+        by_line[line] |= 1 << t;
     });
+    let mut hits: Vec<_> = by_line.into_iter().enumerate().filter(|&(_, terms)| terms != 0).collect();
     let import_only = hits.iter().all(|&(l, _)| imports[l]);
     if !import_only {
         hits.retain(|&(l, _)| !imports[l]);
@@ -730,6 +726,14 @@ mod tests {
             m.occurrences(&input, |_, t| actual[t] += 1);
             assert_eq!(actual, expected, "offset {offset}");
         }
+    }
+
+    #[test]
+    fn passage_combines_terms_in_source_order_before_filtering_imports() {
+        let m = Matcher::new(query_terms("parse message")).unwrap();
+        let text = format!("\u{2003}import parse.message\nmessage()\nparse_message()\n{}parse()", " ".repeat(8192));
+        let p = passage(&m, &[1., 1.], &text, "x.kt").0.remove(0);
+        assert_eq!(p.lines, [(3, "parse_message()".to_owned())]);
     }
 
     #[test]
