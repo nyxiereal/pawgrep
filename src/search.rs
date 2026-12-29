@@ -2,7 +2,7 @@
 use crate::defs::{body_end, clip, defined_name, enclosing};
 use crate::files::{self, read_text};
 use crate::index::Index;
-use crate::mask::{family, mask};
+use crate::mask::{Family, family, mask};
 use crate::text::{MAX_TERMS, MAX_WORD, Term, each_term, is_word, part_end, part_starts, query_terms, stem};
 use aho_corasick::{AhoCorasick, AhoCorasickKind, MatchKind};
 use memchr::memmem::Finder;
@@ -17,6 +17,8 @@ const CANDIDATES: usize = 60;
 /// Files read per query on an indexed tree. The index knows which words a file has, not how often.
 const INDEXED_READS: usize = 1500;
 const WINDOW: usize = 30;
+/// Functions up to this many lines are shown whole.
+const MAX_PLACE: usize = 50;
 const MAX_OUTPUT: usize = 1600;
 pub const DEFAULT_LIMIT: usize = 5;
 pub const MAX_LIMIT: usize = 20;
@@ -481,6 +483,18 @@ pub fn import_lines(code: &[&str]) -> Vec<bool> {
 
 /// Score each matching line with its nearby hits and the start of its function body.
 /// Return file-wide evidence separately so it cannot change the order within a file.
+/// The lines worth reading around a match: the whole function when it is short, or else the part near the match.
+fn extent(code: &[&str], at: usize, label: Option<usize>, fam: Family) -> (usize, usize) {
+    if let Some(l) = label {
+        let close = body_end(&code[..code.len().min(l + MAX_PLACE + 1)], l, fam);
+        if close >= at && close - l < MAX_PLACE {
+            return (l, close);
+        }
+    }
+    let first = at.saturating_sub(10).max(label.unwrap_or(0));
+    (first, (first + WINDOW).min(code.len() - 1).max(at))
+}
+
 fn passage(m: &Matcher, idf: &[f32], text: &str, rel: &str) -> (Vec<Place>, f32) {
     let (fam, masked) = (family(rel), mask(text, rel));
     let mut code = Vec::with_capacity(memchr::memchr_iter(b'\n', masked.as_bytes()).count() + 1);
@@ -580,35 +594,23 @@ fn passage(m: &Matcher, idf: &[f32], text: &str, rel: &str) -> (Vec<Place>, f32)
             + 0.25 * weight(mask)
             + weight(names & !context) * (if func { 1.0 } else { 0.25 } + 0.25 * names.count_ones() as f32)
             + bonus;
-        ranked.push((score, l, start, end));
+        ranked.push((score, l));
     }
     let mut out: Vec<Place> = Vec::with_capacity(PLACE_WEIGHTS.len());
     for _ in 0..PLACE_WEIGHTS.len() {
-        let Some(&(score, at, start, end)) = ranked
+        let Some(&(score, at)) = ranked
             .iter()
             .rev()
-            .filter(|&&(_, _, start, end)| out.iter().all(|p| hits[start].0 >= p.end || hits[end - 1].0 + 1 < p.start))
+            .filter(|&&(_, at)| out.iter().all(|p| at + 1 < p.start || at >= p.end))
             .max_by(|a, b| a.0.total_cmp(&b.0))
         else {
             break;
         };
         let label = enclosing(&code, at, fam);
-        let first = hits[start].0;
-        let first = enclosing(&code, first, fam).filter(|&f| f <= first && first - f < 24).unwrap_or(first);
-        let last = hits[end - 1].0;
-        // Include the end of a short function when several nearby lines match.
-        let last = if first < last
-            && let Some(l) = enclosing(&code, last, fam)
-            && last.abs_diff(l) < 24
-        {
-            let close = body_end(&code[..code.len().min(last + 25)], l, fam);
-            if close > last && close - last < 24 { close } else { last }
-        } else {
-            last
-        };
+        let (first, last) = if import_only { (at, at) } else { extent(&code, at, label, fam) };
         out.push(Place {
             rel: rel.to_string(),
-            start: first.min(label.filter(|&l| at.abs_diff(l) <= WINDOW).unwrap_or(first)) + 1,
+            start: first + 1,
             end: last + 1,
             label: label.filter(|&l| l != at || first == at).map(|l| {
                 if l != at

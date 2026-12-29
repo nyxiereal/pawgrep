@@ -81,7 +81,7 @@ fn index_files(p: &Path) -> Vec<PathBuf> {
 fn live_search_sees_edits_at_once() {
     let e = Env::new();
     let out = e.ok(&["resuming", "playback"]);
-    assert!(out.starts_with("src/player.rs:6-6 pub fn resume_playback(&self) -> u32"), "{out}");
+    assert!(out.starts_with("src/player.rs:6-8 pub fn resume_playback(&self) -> u32"), "{out}");
     assert!(!out.contains("ignored/"), "{out}");
     e.write("src/new.rs", "fn brand_new_feature() {}\n");
     assert!(e.ok(&["brand", "new", "feature"]).starts_with("src/new.rs:1-1"));
@@ -119,7 +119,7 @@ fn index_follows_edits_and_survives_damage() {
     let e = Env::new();
     e.fill();
     assert!(e.ok(&["index"]).starts_with("built"));
-    assert!(e.ok(&["resume", "playback"]).contains("src/player.rs:6-6"));
+    assert!(e.ok(&["resume", "playback"]).contains("src/player.rs:6-8"));
     assert!(e.ok(&["def", "open_socket"]).starts_with("src/net.rs:1-3"));
 
     e.write("src/net.rs", "pub fn renamed_connector() {}\n");
@@ -169,7 +169,7 @@ fn mcp_relay_works_with_and_without_a_daemon() {
             json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"search","arguments":{"query":"resume playback"}}}),
         );
         assert_eq!(r["result"]["isError"], false);
-        assert!(r["result"]["content"][0]["text"].as_str().unwrap().starts_with("src/player.rs:6-6"));
+        assert!(r["result"]["content"][0]["text"].as_str().unwrap().starts_with("src/player.rs:6-8"));
         let r = ask(json!({"jsonrpc":"2.0","id":"x","method":"tools/call","params":{"name":"search","arguments":{}}}));
         assert_eq!((&r["id"], &r["result"]["isError"]), (&json!("x"), &json!(true)));
         assert_eq!(ask(json!({"jsonrpc":"2.0","id":4,"method":"nope"}))["error"]["code"], -32601);
