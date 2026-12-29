@@ -353,9 +353,10 @@ pub fn search(root: &Path, query: &str, limit: usize, deadline: Instant) -> Resu
     ranked.truncate(2 * CANDIDATES);
     let top = ranked.first().map_or(1.0, |r| r.0).max(f32::MIN_POSITIVE);
 
-    let mut places = passages(&ranked, &m, &idf, top, all_idf, wants_tests);
+    let limit = limit.clamp(1, MAX_LIMIT);
+    let mut places = passages(&ranked, &m, &idf, top, all_idf, wants_tests, limit);
     places.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.rel.cmp(&b.rel)));
-    places.truncate(limit.clamp(1, MAX_LIMIT));
+    places.truncate(limit);
     Ok(Found { places, note })
 }
 
@@ -431,8 +432,37 @@ fn best_sections(h: &Hit, buf: &[u8], m: &Matcher, idf: &[f32]) -> Vec<Place> {
     unique
 }
 
+fn filename_terms(m: &Matcher, rel: &str) -> u32 {
+    let mut context = 0;
+    m.each(rel.rsplit('/').next().unwrap_or(rel).as_bytes(), |_, t| context |= 1 << t);
+    context
+}
+
+// Maximise each positive term in passage in the same order, even if the file changed since the scan.
+fn passage_ceiling(idf: &[f32], all: f32, context: u32) -> f32 {
+    let other: f32 = idf.iter().enumerate().filter(|(i, _)| context & (1 << i) == 0).map(|(_, w)| *w).sum();
+    let mut bonus = 0.0;
+    if (context.count_ones() as usize) < idf.len() {
+        bonus = 0.8 * other + 1.2 * other;
+        if idf.len() >= 3 {
+            bonus += 3.0 * all;
+        }
+    }
+    let line = all + 0.18 * all + 0.25 * all + other * (1.0 + 0.25 * idf.len() as f32) + bonus;
+    0.22 * line + (0.65 * all + 0.4 * all)
+}
+
 /// Score the leading files independently. Keep their order for tied results.
-fn passages(ranked: &[(f32, &Hit)], m: &Matcher, idf: &[f32], top: f32, all_idf: f32, wants_tests: bool) -> Vec<Place> {
+fn passages(
+    ranked: &[(f32, &Hit)],
+    m: &Matcher,
+    idf: &[f32],
+    top: f32,
+    all_idf: f32,
+    wants_tests: bool,
+    limit: usize,
+) -> Vec<Place> {
+    let best = Mutex::new([0.0f32; MAX_LIMIT]);
     let next = AtomicUsize::new(0);
     let work = || {
         let mut buf = Vec::new();
@@ -440,11 +470,27 @@ fn passages(ranked: &[(f32, &Hit)], m: &Matcher, idf: &[f32], top: f32, all_idf:
         loop {
             let i = next.fetch_add(1, Ordering::Relaxed);
             let Some(&(score, h)) = ranked.get(i) else { break };
+            let path = path_weight(&h.rel, wants_tests);
+            let floor = best.lock().unwrap()[limit - 1];
+            // Ties depend on the path. Later places only get smaller weights.
+            if floor > 0.0
+                && score / top + passage_ceiling(idf, all_idf, filename_terms(m, &h.rel)) / all_idf * path < floor
+            {
+                continue;
+            }
             if !read_text(&h.path, &mut buf) {
                 continue;
             }
             for (j, mut p) in best_sections(h, &buf, m, idf).into_iter().enumerate() {
-                p.score = (score / top + p.score / all_idf * path_weight(&h.rel, wants_tests)) * PLACE_WEIGHTS[j];
+                debug_assert!(p.score <= passage_ceiling(idf, all_idf, filename_terms(m, &h.rel)));
+                p.score = (score / top + p.score / all_idf * path) * PLACE_WEIGHTS[j];
+                if p.score > floor {
+                    let mut best = best.lock().unwrap();
+                    if p.score > best[limit - 1] {
+                        best[limit - 1] = p.score;
+                        best[..limit].sort_unstable_by(|a, b| b.total_cmp(a));
+                    }
+                }
                 places.push((i, p));
             }
         }
@@ -555,8 +601,7 @@ fn passage(m: &Matcher, idf: &[f32], text: &str, rel: &str) -> (Vec<Place>, f32)
     let mut ranked = Vec::with_capacity(hits.len());
     let mut peak = 0.0f32;
     let mut all_names = 0u32;
-    let mut context = 0u32;
-    m.each(rel.rsplit('/').next().unwrap_or(rel).as_bytes(), |_, t| context |= 1 << t);
+    let context = filename_terms(m, rel);
     const RADIUS: usize = 48;
     let mut start = 0;
     let mut end = 0;
@@ -743,6 +788,20 @@ mod tests {
         let p = passage(&m, &[1.0], text, "x.rs").0.remove(0);
         assert_eq!(p.label.as_deref(), Some("show"));
         assert_eq!(p.lines, [(3, "emit(\"target\"); // comment".to_string())]);
+    }
+
+    #[test]
+    fn passage_ceiling_covers_name_and_body_bonuses() {
+        let text = "fn parse() {\n parse(message, bytes);\n parse(message, bytes);\n parse(message, bytes);\n}";
+        for query in ["parse", "parse message", "parse message bytes"] {
+            let m = Matcher::new(query_terms(query)).unwrap();
+            let idf = &[0.2, 1.1, 3.7][..m.terms.len()];
+            for rel in ["lib.rs", "parse.rs", "parse_message_bytes.rs"] {
+                let (places, file) = passage(&m, idf, text, rel);
+                let bound = passage_ceiling(idf, idf.iter().sum(), filename_terms(&m, rel));
+                assert!(places[0].score + file <= bound);
+            }
+        }
     }
 
     #[test]
