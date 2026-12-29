@@ -150,12 +150,11 @@ fn listener() -> io::Result<(UnixListener, bool)> {
     }
     let path = socket_path();
     // Held until exit, so two daemons starting together cannot replace each other's socket.
+    // SAFETY: umask has no preconditions.
+    unsafe { libc::umask(0o077) };
     let lock = std::fs::File::create(path.with_extension("lock"))?;
-    // SAFETY: flock on a descriptor this function owns, and umask has no preconditions.
-    let locked = unsafe {
-        libc::umask(0o077);
-        libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0
-    };
+    // SAFETY: flock on a descriptor this function owns.
+    let locked = unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0 };
     std::mem::forget(lock);
     if !locked || UnixStream::connect(&path).is_ok() {
         return Err(io::Error::other(format!("a daemon already listens on {}", path.display())));
@@ -206,10 +205,10 @@ pub fn serve() -> io::Result<()> {
 
 /// Ask the daemon, or do the work here when no daemon answers. A search changes nothing, so repeating it is safe.
 pub fn call(tool: &str, args: &Value, cwd: &Path) -> Result<String, String> {
-    let ask = || -> io::Result<Value> {
+    let ask = |build: u64| -> io::Result<Value> {
         let stream = UnixStream::connect(socket_path())?;
         stream.set_read_timeout(Some(Duration::from_secs(90)))?;
-        let req = json!({"tool": tool, "args": args, "cwd": cwd, "build": build_time()});
+        let req = json!({"tool": tool, "args": args, "cwd": cwd, "build": build});
         (&stream).write_all(format!("{req}\n").as_bytes())?;
         let mut line = String::new();
         BufReader::new(&stream).read_line(&mut line)?;
@@ -217,13 +216,16 @@ pub fn call(tool: &str, args: &Value, cwd: &Path) -> Result<String, String> {
     };
     // An outdated daemon finishes its searches and exits, and then systemd starts the new one.
     let patience = Instant::now() + 6 * TIME_LIMIT;
-    while let Ok(reply) = ask() {
+    let mut build = build_time();
+    while let Ok(reply) = ask(build) {
         if reply["stale"] != true {
             return match reply["ok"].as_str() {
                 Some(t) => Ok(t.to_string()),
                 None => Err(reply["error"].as_str().unwrap_or("bad reply from the pawgrep daemon").to_string()),
             };
         }
+        // One call retires a daemon at most once. If systemd starts the same old binary again, use it.
+        build = 0;
         // Searching here instead would run outside the daemon's limits.
         if Instant::now() > patience {
             return Err("the pawgrep daemon is busy restarting after an upgrade, try again".into());

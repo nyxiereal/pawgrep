@@ -50,7 +50,7 @@ Cursor (`~/.cursor/mcp.json`) and Antigravity (`~/.gemini/config/mcp_config.json
 
 Each agent runs `pawgrep mcp`, a relay that uses about 4 MB of RAM. All searches run in one daemon that systemd starts on the first call. The daemon exits after five idle minutes, runs two searches at a time, and is limited to 256 MB of RAM and low CPU and disk priority. Without the daemon, the relay searches by itself.
 
-pawgrep refuses to search `/`, your home directory, or a directory that is or contains a mount point. Inside a repository it skips anything mounted there.
+pawgrep refuses to search `/`, your home directory, or a directory that is or contains a mount point. A Git repository is always allowed, even when it is a mount point itself, but anything mounted inside it is skipped.
 
 ## Huge trees
 
