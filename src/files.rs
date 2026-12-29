@@ -14,10 +14,13 @@ const MAX_SOURCE: u64 = 16 << 20;
 /// Buffers above this size go back to the allocator, because the daemon has little memory.
 const KEEP_BUFFER: usize = 2 << 20;
 
-fn max_len(path: &Path) -> u64 {
-    let name = path.file_name().unwrap_or_default().to_string_lossy();
-    let prose = [".md", ".mdx", ".rst"].iter().any(|e| name.ends_with(e));
-    if family(&name) == Family::Text && !prose { MAX_DATA } else { MAX_SOURCE }
+fn is_prose(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    [".md", ".mdx", ".rst"].iter().any(|e| name.ends_with(e))
+}
+
+fn max_len(name: &str) -> u64 {
+    if family(name) == Family::Text && !is_prose(name) { MAX_DATA } else { MAX_SOURCE }
 }
 
 const SKIP_DIRS: &[&str] = &["node_modules", "__pycache__"];
@@ -177,7 +180,8 @@ pub fn read_text(path: &Path, buf: &mut Vec<u8>) -> bool {
     if buf.capacity() > KEEP_BUFFER {
         *buf = Vec::new();
     }
-    let max = max_len(path);
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let max = max_len(&name);
     // The file may have been swapped for a FIFO since the walk, and opening one would block forever.
     let open = || {
         use std::os::unix::fs::OpenOptionsExt;
@@ -192,7 +196,8 @@ pub fn read_text(path: &Path, buf: &mut Vec<u8>) -> bool {
     if f.take(max + 1).read_to_end(buf).is_err() || buf.len() as u64 > max || memchr::memchr(0, buf).is_some() {
         return false;
     }
-    buf.len() < 20_000 || buf.len() / (memchr::memchr_iter(b'\n', buf).count() + 1) < 400
+    // Long lines mean minified code, except in prose, where a table row or paragraph is one line.
+    buf.len() < 20_000 || is_prose(&name) || buf.len() / (memchr::memchr_iter(b'\n', buf).count() + 1) < 400
 }
 
 /// Resolve the directory to search, refusing ones that would crawl a whole disk.

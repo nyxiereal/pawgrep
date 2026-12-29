@@ -458,3 +458,15 @@ fn many_definitions_are_listed_not_guessed() {
     let out = e.ok(&["def", "chat"]);
     assert!(out.contains("body3();") && out.contains("body4();"), "{out}");
 }
+
+#[test]
+fn places_contain_their_match() {
+    let e = Env::new();
+    let body = "    step();\n".repeat(80);
+    e.write("a.cs", &format!("public class LoginForm : Form\n{{\n{body}}}\n"));
+    e.write("b.c", &format!("static int decode_frame(int x)\n{{\n#ifdef A\n{body}#endif\n}}\n"));
+    e.write("c.rs", "// Reads the zebra crossing first.\n// More words.\nfn answer() {\n    go();\n}\n");
+    assert!(e.ok(&["LoginForm"]).starts_with("a.cs:1-31 "), "{}", e.ok(&["LoginForm"]));
+    assert!(e.ok(&["decode", "frame"]).starts_with("b.c:1-31 "), "{}", e.ok(&["decode", "frame"]));
+    assert!(e.ok(&["zebra", "crossing"]).starts_with("c.rs:1-5 answer\n  1: "), "{}", e.ok(&["zebra", "crossing"]));
+}

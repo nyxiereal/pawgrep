@@ -47,7 +47,7 @@ pub fn mask(text: &str, path: &str) -> String {
         || matches!(ext, "php" | "sql" | "dart" | "groovy");
     let triple = matches!(
         ext,
-        "py" | "pyi" | "kt" | "kts" | "java" | "scala" | "swift" | "groovy" | "dart" | "ex" | "exs" | "jl" | "cs"
+        "py" | "pyi" | "kt" | "kts" | "java" | "scala" | "swift" | "groovy" | "dart" | "ex" | "exs" | "jl"
     );
     let templates = matches!(ext, "kt" | "kts" | "dart" | "groovy");
     let slash_quotes = slashes && !hash && !matches!(fam, Family::Script | Family::Go);
@@ -83,6 +83,11 @@ pub fn mask(text: &str, path: &str) -> String {
             let width = quote_width(b, i);
             let e = template_end(b, i, width);
             (i + width, if width == 3 { e + 3 } else { e }, e + width)
+        } else if ext == "cs" && b[i..].starts_with(b"\"\"\"") {
+            // A C# raw string closes with as many quotes as it opens with.
+            let width = b[i..].iter().take_while(|&&q| q == b'"').count();
+            let e = find(b, i + width, &b[i..i + width]).map_or(b.len(), |e| e + width);
+            (i + width, e, e)
         } else if triple && quote && next == c && b.get(i + 2) == Some(&c) {
             let e = find(b, i + 3, &[c; 3]).unwrap_or(b.len());
             // The closing quotes may sit left of the code, so they must not look like the end of a block.
@@ -128,6 +133,10 @@ pub fn mask(text: &str, path: &str) -> String {
 fn regex_starts(b: &[u8], i: usize) -> bool {
     let before = b[..i].trim_ascii_end();
     let Some(&last) = before.last() else { return true };
+    // In markup, a slash after a tag is text. After `=>` it is not.
+    if last == b'>' && !before.ends_with(b"=>") {
+        return false;
+    }
     if b"(,=[!&|?:;{}+-*%~^<>".contains(&last) {
         // `</div>` and `<br/>` are markup.
         return !(last == b'<' && before.len() == i);
@@ -302,6 +311,8 @@ mod tests {
         check("a.ts", "a / b / c; {", "a / b / c; {");
         check("a.ts", "`${s.replace(/\"/g, 1)}` {", "`                     ` {");
         check("a.tsx", "<b>{x}</b><br/> `a`", "<b>{x}</b><br/> ` `");
+        check("a.tsx", "<b>{x}</b> / <a href=\"/d\">", "<b>{x}</b> / <a href=\"  \">");
+        check("a.cs", "\"\"\"\"\n \"\"\" }\n\"\"\"\" {", "\"\"\"\"\n      \n     {");
         check("a.cs", "x = @\"a\\\"; {", "x = @\"  \"; {");
         check("a.cs", "$@\"}\n\"\"}\" {", "$@\" \n   \" {");
     }

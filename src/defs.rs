@@ -195,6 +195,10 @@ pub fn def_strength(line: &str, start: usize, end: usize, fam: Family) -> u8 {
     if words(trimmed).next().is_some_and(|w| NOT_TYPES.contains(&w)) {
         return 0;
     }
+    // PowerShell names such as `Get-Item` are one word.
+    if fam == Family::Other && post.starts_with('-') && post[1..].starts_with(is_ident) {
+        return 0;
+    }
     let after = post.trim_start();
     let after_ident = after.split(|c| !is_ident(c)).next().unwrap_or("");
     let past = skip_generics(post);
@@ -270,12 +274,9 @@ pub fn def_strength(line: &str, start: usize, end: usize, fam: Family) -> u8 {
     if past.starts_with('(') {
         match fam {
             Family::TypeFirst => {
-                // `ready && check(x)` and `a * check(x)` are expressions.
-                let expression = trimmed.contains("&&")
-                    || trimmed.contains(" * ")
-                    || trimmed.contains(" ? ")
-                    || trimmed.contains(" & ");
-                let named = trimmed.ends_with('~') || words(trimmed).next().is_some();
+                // `ready && check(x)` is an expression, and `void * alloc(x)` is not.
+                let expression = trimmed.contains("&&") || trimmed.contains(" ? ");
+                let named = trimmed.trim_end().ends_with('~') || words(trimmed).next().is_some();
                 let typed = named
                     && !expression
                     && (trimmed.ends_with([' ', '\t', '*', '&', '~']) || trimmed.ends_with("::"))
@@ -287,7 +288,7 @@ pub fn def_strength(line: &str, start: usize, end: usize, fam: Family) -> u8 {
                 let alone = pre.is_empty() && !after.trim_end().ends_with([';', ',']);
                 if typed || alone {
                     // A constructor repeats the name of its type, and the type is the better answer.
-                    let constructor = trimmed.ends_with('~')
+                    let constructor = trimmed.trim_end().ends_with('~')
                         || words(trimmed).all(|w| CONSTRUCTOR_WORDS.contains(&w))
                         || trimmed.ends_with("::") && words(trimmed).next_back() == line.get(start..end);
                     return if after.trim_end().ends_with(';') {
@@ -446,16 +447,22 @@ fn indent(line: &str) -> usize {
 
 /// Last line (inclusive) of the definition that starts at `start`. `lines` must be masked.
 pub fn body_end(lines: &[&str], start: usize, fam: Family) -> usize {
+    // Brackets that never balance, as after an odd `#ifdef`, leave only the indentation to go by.
+    body_within(lines, start, fam, 5000).unwrap_or_else(|| indented_end(lines, start))
+}
+
+/// Like `body_end`, but `None` when the end is more than `limit` lines away.
+pub fn body_within(lines: &[&str], start: usize, fam: Family, limit: usize) -> Option<usize> {
     let last = lines.len() - 1;
     if lines[start].trim_start().starts_with("#define") {
-        return (start..lines.len()).find(|&i| !lines[i].trim_end().ends_with('\\')).unwrap_or(last);
+        return Some((start..lines.len()).find(|&i| !lines[i].trim_end().ends_with('\\')).unwrap_or(last));
     }
     // Only a type can list more supertypes after a comma. Elsewhere it separates sibling items.
     let is_type = words(lines[start]).any(|w| TYPE_KEYWORDS.contains(&w) || matches!(w, "interface" | "object"));
     let mut open: Vec<u8> = Vec::new();
     // Inside a `throws` or `where` list that goes on after a comma.
     let mut lists = false;
-    for n in start..lines.len().min(start + 5000) {
+    for n in start..lines.len().min(start + limit) {
         let line = lines[n];
         let next = lines.get(n + 1).map_or("", |l| l.trim_start());
         let carries_on = |rest: &str| {
@@ -476,13 +483,13 @@ pub fn body_end(lines: &[&str], start: usize, fam: Family) -> usize {
                 b'}' if open.pop() == Some(b'{') && open.is_empty() => {
                     // `}` can also end an inline type, or a lambda in the middle of an expression.
                     let rest = line[i + 1..].trim_start();
-                    let next_chains = next.starts_with(['.', '?'])
+                    let next_chains = next.starts_with(['.', '?', '|', '&', '>'])
                         || ["else", "catch", "finally"].iter().any(|w| next.starts_with(w));
                     if !(carries_on(rest) || rest.is_empty() && next_chains) {
-                        return n;
+                        return Some(n);
                     }
                 }
-                b';' if open.is_empty() => return n,
+                b';' if open.is_empty() => return Some(n),
                 _ => {}
             }
         }
@@ -491,7 +498,7 @@ pub fn body_end(lines: &[&str], start: usize, fam: Family) -> usize {
         }
         if fam == Family::Indented {
             let end = indented_end(lines, start);
-            return if lines.get(end + 1).is_some_and(|l| l.trim() == "end") { end + 1 } else { end };
+            return Some(if lines.get(end + 1).is_some_and(|l| l.trim() == "end") { end + 1 } else { end });
         }
         let starts_list = |w: &str| matches!(w, "extends" | "implements" | "throws" | "where" | "permits" | "with");
         let (code, last) = (line.trim_end(), words(line).next_back().unwrap_or(""));
@@ -505,13 +512,10 @@ pub fn body_end(lines: &[&str], start: usize, fam: Family) -> usize {
         if hangs || carries_on(next) || next.starts_with("->") || next.starts_with("&&") {
             continue;
         }
-        return if indent(lines.get(n + 1).unwrap_or(&"")) > indent(lines[start]) {
-            indented_end(lines, start)
-        } else {
-            n
-        };
+        let deeper = indent(lines.get(n + 1).unwrap_or(&"")) > indent(lines[start]);
+        return Some(if deeper { indented_end(lines, start) } else { n });
     }
-    indented_end(lines, start)
+    None
 }
 
 fn indented_end(lines: &[&str], start: usize) -> usize {
@@ -1012,6 +1016,8 @@ mod tests {
             ("a.c", "#define MAX_LEN 10", "MAX_LEN"),
             ("a.c", "static int foo_bar(struct x *p)", "foo_bar"),
             ("a.c", "struct foo *bar(int x)", "bar"),
+            ("a.c", "static void * alloc_buf(size_t n) {", "alloc_buf"),
+            ("a.cc", "int & get_ref(int *p) {", "get_ref"),
             ("a.c", "typedef void (*init_t)(void);", "init_t"),
             ("a.cc", "void Foo::bar(int x) {", "bar"),
             ("a.cc", "Widget::Widget(int x) {", "Widget"),
@@ -1060,6 +1066,8 @@ mod tests {
             ("a.c", "    && ec_tell(&dec) + 17", "ec_tell"),
             ("a.c", "    ready && check(s)", "check"),
             ("a.c", "    x = a * check(s)", "check"),
+            ("a.c", "    * check(s)", "check"),
+            ("a.ps1", "function Get-FreePort([int]$port) {", "Get"),
             ("a.py", "x = 1  # def parse(", "parse"),
             ("a.rs", "fn outline(out: &mut String, lines: &[&str]) {", "String"),
             ("a.calx", "fn hotbar(network: mut Network, on: bool) {", "Network"),
@@ -1107,6 +1115,8 @@ mod tests {
             ("a.kt", "fun a() = if (x) {\n  1\n} else {\n  2\n}\nval b = 1", 4),
             ("a.tsx", "export function A({ x }: { x: T[] }) {\n  return 1\n}\nfoo", 2),
             ("a.ts", "const f = (x: { a: 1 }): { b: 2 } => {\n  return 'a } b'\n}\nfoo", 2),
+            ("a.ts", "type A =\n  | { t: 1 }\n  | { t: 2 };\nfoo", 2),
+            ("a.ts", "async function g(\n  id: string,\n): Promise<\n  | { a: 1 }\n  | null\n> {\n  x();\n}\nfoo", 7),
             ("a.go", "func f(d <-chan struct{}) interface{} {\n\treturn 1\n}\nx", 2),
             ("a.java", "public class A\n    extends B {\n  int x;\n}\nx", 3),
         ] {

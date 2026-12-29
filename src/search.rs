@@ -1,5 +1,5 @@
 //! Ranked keyword search over files and the strongest distinct passages in each.
-use crate::defs::{body_end, clip, defined_name, enclosing};
+use crate::defs::{body_end, body_within, clip, defined_name, enclosing};
 use crate::files::{self, read_text};
 use crate::index::Index;
 use crate::mask::{Family, family, mask};
@@ -486,12 +486,16 @@ pub fn import_lines(code: &[&str]) -> Vec<bool> {
 /// The lines worth reading around a match: the whole function when it is short, or else the part near the match.
 fn extent(code: &[&str], at: usize, label: Option<usize>, fam: Family) -> (usize, usize) {
     if let Some(l) = label {
-        let close = body_end(&code[..code.len().min(l + MAX_PLACE + 1)], l, fam);
-        if close >= at && close - l < MAX_PLACE {
-            return (l, close);
+        // A comment above a function is labelled with the function, and belongs to what is worth reading.
+        let from = l.min(at);
+        if let Some(close) = body_within(code, l, fam, MAX_PLACE)
+            && close >= at
+            && close - from < MAX_PLACE
+        {
+            return (from, close);
         }
     }
-    let first = at.saturating_sub(10).max(label.unwrap_or(0));
+    let first = at.saturating_sub(10).max(label.filter(|&l| l <= at).unwrap_or(0));
     (first, (first + WINDOW).min(code.len() - 1).max(at))
 }
 
