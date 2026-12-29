@@ -678,6 +678,29 @@ fn is_prototype(rest: &str) -> bool {
     false
 }
 
+/// Only direct entries of an enum count, never names in their constructor arguments.
+fn enum_entry(lines: &[&str], n: usize, at: usize, end: usize) -> bool {
+    let line = lines[n];
+    let after = line[end..].trim_start();
+    if !after.is_empty() && !after.starts_with([',', ';', '(', '{', '}']) {
+        return false;
+    }
+    let before = &line[..at];
+    let (header, entries) = if let Some((head, entries)) = before.split_once('{') {
+        (head, entries)
+    } else {
+        let Some(parent) = ancestors(lines, n).next() else { return false };
+        let head = lines[parent].trim_end();
+        if head.contains('{') && !head.ends_with('{') {
+            return false;
+        }
+        (head, before)
+    };
+    header.contains("enum class ")
+        && entries.split(',').all(|e| e.trim().chars().all(is_ident))
+        && (entries.trim().is_empty() || entries.trim_end().ends_with(','))
+}
+
 #[derive(Debug)]
 struct Def {
     path: PathBuf,
@@ -727,6 +750,7 @@ fn scan(
     let imports = crate::search::import_lines(&lines);
     let mut found = 0;
     let mut go_block = false;
+    let enums = fam == Family::Kotlin && masked.contains("enum class ");
     // Files that never mention the owner need no tracking.
     let tracked = owner.filter(|o| text.contains(o));
     // The blocks open around the current line, as indent and whether the line that opens them names the owner.
@@ -774,6 +798,9 @@ fn scan(
                 {
                     let from = line.as_ptr() as usize - masked.as_ptr() as usize + end;
                     s = if opens_block(&masked[from..]) && !SCRIPT_CONTROL.contains(&symbol) { SCOPE } else { 0 };
+                }
+                if s == 0 && enums && enum_entry(&lines, n, at, end) {
+                    s = VALUE;
                 }
                 if s == 0
                     && go_block
@@ -1110,6 +1137,18 @@ mod tests {
             scan(Path::new("x.rs"), "x.rs", src, name, &Finder::new(name), None, &mut defs);
             assert_eq!(defs.len(), 1);
             assert_eq!(defs[0].line, src.split(|&b| b == b'\n').count() - 1);
+        }
+    }
+
+    #[test]
+    fn kotlin_enum_entries_exclude_arguments_and_method_bodies() {
+        let text = "enum class A { One, Two }\nenum class B(val id: Int) {\n    Three(ID),\n    Four(4);\n    fun five() {\n        call()\n    }\n}\nenum class C(val id: Int) { Five(\n    ARG\n) }";
+        for (name, want) in
+            [("Two", Some(0)), ("Three", Some(2)), ("Four", Some(3)), ("ID", None), ("call", None), ("ARG", None)]
+        {
+            let mut defs = Vec::new();
+            scan(Path::new("x.kt"), "x.kt", text.as_bytes(), name, &Finder::new(name), None, &mut defs);
+            assert_eq!(defs.first().map(|d| d.line), want, "{name}");
         }
     }
 
