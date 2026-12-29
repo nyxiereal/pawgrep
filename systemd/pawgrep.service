@@ -2,6 +2,8 @@
 Description=pawgrep code search daemon
 Requires=pawgrep.socket
 After=pawgrep.socket
+# Too many quick starts would otherwise disable the socket until someone resets it.
+StartLimitIntervalSec=0
 
 [Service]
 ExecStart="@EXE@" daemon

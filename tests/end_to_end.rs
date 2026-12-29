@@ -492,3 +492,82 @@ fn tied_types_share_the_output() {
     }
     assert!(e.ok(&["def", "run"]).contains("[T2] public void run()"));
 }
+
+/// Starts daemons on one socket the way systemd does, and counts them.
+struct Supervisor {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    starts: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    pid: std::sync::Arc<std::sync::atomic::AtomicI32>,
+}
+
+impl Supervisor {
+    fn new(e: &Env, exe: PathBuf) -> Self {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::process::CommandExt;
+        use std::sync::atomic::Ordering::SeqCst;
+        let listener = std::os::unix::net::UnixListener::bind(e.dir.path().join("sock")).unwrap();
+        let s = Self { stop: Default::default(), starts: Default::default(), pid: Default::default() };
+        let (stop, starts, pid) = (s.stop.clone(), s.starts.clone(), s.pid.clone());
+        std::thread::spawn(move || {
+            while !stop.load(SeqCst) {
+                starts.fetch_add(1, SeqCst);
+                let fd = listener.as_raw_fd();
+                let mut c = Command::new("sh");
+                c.args(["-c", "LISTEN_PID=$$ LISTEN_FDS=1 exec \"$0\" daemon"]).arg(&exe);
+                // SAFETY: dup2 and fcntl are async-signal-safe.
+                unsafe {
+                    c.pre_exec(move || {
+                        if fd == 3 {
+                            libc::fcntl(3, libc::F_SETFD, 0);
+                        } else {
+                            libc::dup2(fd, 3);
+                        }
+                        Ok(())
+                    })
+                };
+                let mut child = c.spawn().unwrap();
+                pid.store(child.id() as i32, SeqCst);
+                child.wait().unwrap();
+            }
+        });
+        s
+    }
+}
+
+impl Drop for Supervisor {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        // SAFETY: the child is still running, because only its exit lets the thread store another pid.
+        unsafe { libc::kill(self.pid.load(std::sync::atomic::Ordering::SeqCst), libc::SIGKILL) };
+    }
+}
+
+#[test]
+fn daemon_restarts_once_per_upgrade_and_never_for_other_copies() {
+    let e = Env::new();
+    let exe = e.dir.path().join("pawgrep");
+    // Written under another name first, as a package manager does.
+    let install = || {
+        fs::copy(env!("CARGO_BIN_EXE_pawgrep"), e.dir.path().join("new")).unwrap();
+        fs::rename(e.dir.path().join("new"), &exe).unwrap();
+    };
+    install();
+    let old = fs::File::options().write(true).open(&exe).unwrap();
+    old.set_modified(std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1)).unwrap();
+    drop(old);
+    let s = Supervisor::new(&e, exe.clone());
+    let starts = || s.starts.load(std::sync::atomic::Ordering::SeqCst);
+    // The client is a far newer copy at another path.
+    for _ in 0..30 {
+        assert!(e.ok(&["resume", "playback"]).starts_with("src/player.rs"));
+    }
+    assert_eq!(starts(), 1);
+    install();
+    for _ in 0..30 {
+        assert!(e.ok(&["resume", "playback"]).starts_with("src/player.rs"));
+    }
+    assert_eq!(starts(), 2);
+    fs::remove_file(&exe).unwrap();
+    assert!(e.ok(&["resume", "playback"]).starts_with("src/player.rs"));
+    assert_eq!(starts(), 2);
+}

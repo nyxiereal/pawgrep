@@ -3,9 +3,10 @@ use crate::{defs, files, search};
 use serde_json::{Value, json};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 const TIME_LIMIT: Duration = Duration::from_secs(10);
@@ -14,14 +15,25 @@ const MAX_REQUEST: u64 = 64 << 10;
 /// Searches running at once. Others wait, so parallel agents cannot multiply CPU and memory use.
 const SLOTS: usize = 2;
 
-/// When this binary was installed, in nanoseconds. A newer client makes an older daemon step aside.
-/// Read once at startup, because an upgrade replaces the file while old processes still run.
-pub fn build_time() -> u64 {
-    static TIME: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *TIME.get_or_init(|| {
-        let made = std::env::current_exe().and_then(|e| e.metadata()).and_then(|m| m.modified()).ok();
-        made.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos() as u64)
-    })
+/// The file this daemon runs from, and what identified it at startup.
+static INSTALLED: OnceLock<Option<(PathBuf, Identity)>> = OnceLock::new();
+
+/// Inode and modification time.
+type Identity = (u64, i64, i64);
+
+fn identity(path: &Path) -> Option<Identity> {
+    path.metadata().ok().map(|m| (m.ino(), m.mtime(), m.mtime_nsec()))
+}
+
+/// True when an upgrade has replaced the file this daemon runs from. After a restart the two match again, so this can
+/// never restart the daemon twice for one upgrade. A missing file is an upgrade in progress or a removal.
+fn replaced() -> bool {
+    let installed = INSTALLED.get_or_init(|| {
+        let path = std::env::current_exe().ok()?;
+        let id = identity(&path)?;
+        Some((path, id))
+    });
+    installed.as_ref().is_some_and(|(path, id)| identity(path).is_some_and(|now| now != *id))
 }
 
 pub fn socket_path() -> PathBuf {
@@ -117,10 +129,7 @@ fn answer(shared: &Shared, stream: &UnixStream) -> io::Result<()> {
     BufReader::new(stream.take(MAX_REQUEST)).read_line(&mut line)?;
     let result = match serde_json::from_str::<Value>(&line) {
         // The request goes back unanswered and the caller retries against the new binary.
-        Ok(req)
-            if shared.activated
-                && (shared.lock().retiring || req["build"].as_u64().is_some_and(|b| b > build_time())) =>
-        {
+        Ok(_) if shared.activated && (shared.lock().retiring || replaced()) => {
             shared.lock().retiring = true;
             let mut w = stream;
             return w.write_all(b"{\"stale\":true}\n");
@@ -167,7 +176,7 @@ fn listener() -> io::Result<(UnixListener, bool)> {
 }
 
 pub fn serve() -> io::Result<()> {
-    build_time();
+    replaced();
     let (listener, activated) = listener()?;
     let shared = Arc::new(Shared { activated, ..Shared::default() });
     shared.lock().last = Some(Instant::now());
@@ -205,10 +214,10 @@ pub fn serve() -> io::Result<()> {
 
 /// Ask the daemon, or do the work here when no daemon answers. A search changes nothing, so repeating it is safe.
 pub fn call(tool: &str, args: &Value, cwd: &Path) -> Result<String, String> {
-    let ask = |build: u64| -> io::Result<Value> {
+    let ask = || -> io::Result<Value> {
         let stream = UnixStream::connect(socket_path())?;
         stream.set_read_timeout(Some(Duration::from_secs(90)))?;
-        let req = json!({"tool": tool, "args": args, "cwd": cwd, "build": build});
+        let req = json!({"tool": tool, "args": args, "cwd": cwd});
         (&stream).write_all(format!("{req}\n").as_bytes())?;
         let mut line = String::new();
         BufReader::new(&stream).read_line(&mut line)?;
@@ -216,16 +225,14 @@ pub fn call(tool: &str, args: &Value, cwd: &Path) -> Result<String, String> {
     };
     // An outdated daemon finishes its searches and exits, and then systemd starts the new one.
     let patience = Instant::now() + 6 * TIME_LIMIT;
-    let mut build = build_time();
-    while let Ok(reply) = ask(build) {
+    while let Ok(reply) = ask() {
         if reply["stale"] != true {
             return match reply["ok"].as_str() {
                 Some(t) => Ok(t.to_string()),
                 None => Err(reply["error"].as_str().unwrap_or("bad reply from the pawgrep daemon").to_string()),
             };
         }
-        // One call retires a daemon at most once. If systemd starts the same old binary again, use it.
-        build = 0;
+
         // Searching here instead would run outside the daemon's limits.
         if Instant::now() > patience {
             return Err("the pawgrep daemon is busy restarting after an upgrade, try again".into());

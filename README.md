@@ -78,7 +78,7 @@ pawgrep skips source files over 16 MB and data files, such as JSON and XML, over
 
 ## Measurements
 
-These compare pawgrep 0.1.0 with zvec-grep 0.3.1 (Potion Code embeddings, hybrid search) on one desktop with a Ryzen CPU and an NVMe drive. The large tree is an Android 17 checkout.
+These compare pawgrep 0.1 with zvec-grep 0.3.1 (Potion Code embeddings, hybrid search) on one desktop with a Ryzen CPU and an NVMe drive. The large tree is an Android 17 checkout.
 
 | Android tree | pawgrep | zvec-grep |
 |---|---:|---:|

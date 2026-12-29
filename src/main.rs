@@ -1,7 +1,7 @@
 use pawgrep::{daemon, files, index, mcp};
 use serde_json::json;
 use std::path::PathBuf;
-use std::process::{Command, ExitCode};
+use std::process::{Command, ExitCode, Stdio};
 
 const HELP: &str = "pawgrep: ranked code search for coding agents
 
@@ -32,6 +32,11 @@ fn setup() -> Result<(), String> {
     for (name, text) in [("pawgrep.service", SERVICE.replace("@EXE@", exe)), ("pawgrep.socket", SOCKET.to_string())] {
         std::fs::write(dir.join(name), text).map_err(|e| format!("{name}: {e}"))?;
     }
+    // Version 0.1.0 could leave the units disabled by systemd's start limit. This fails when they are not loaded yet.
+    let _ = Command::new("systemctl")
+        .args(["--user", "reset-failed", "pawgrep.service", "pawgrep.socket"])
+        .stderr(Stdio::null())
+        .status();
     for args in [&["daemon-reload"][..], &["enable", "--now", "pawgrep.socket"], &["try-restart", "pawgrep.service"]] {
         let ok = Command::new("systemctl").arg("--user").args(args).status().map_err(|e| format!("systemctl: {e}"))?;
         if !ok.success() {
