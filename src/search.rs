@@ -325,19 +325,25 @@ fn passages(ranked: &[(f32, &Hit)], m: &Matcher, idf: &[f32], top: f32, all_idf:
 
 /// Marks import lines, including lists that span lines. Imports repeat names and say nothing about where work happens.
 pub fn import_lines(code: &[&str]) -> Vec<bool> {
-    let mut open = false;
+    // Open brackets of the current import, and how many lines it may still take if they never close.
+    let (mut depth, mut left) = (0i32, 0);
     code.iter()
         .map(|line| {
-            let l = line.trim();
-            if open {
-                open = !(l.starts_with([')', '}']) || l.ends_with("};") || l.ends_with(");"));
-                return true;
-            }
-            let import = ["import ", "from ", "use ", "pub use ", "using ", "package ", "#include"]
+            let l = line.trim_start();
+            let starts = ["import ", "from ", "use ", "pub use ", "using ", "package ", "#include"]
                 .iter()
                 .any(|k| l.starts_with(k));
-            open = import && l.ends_with(['(', '{', ',']);
-            import
+            if depth <= 0 || left == 0 {
+                (depth, left) = (0, 300);
+                if !starts {
+                    return false;
+                }
+            }
+            left -= 1;
+            for c in l.bytes() {
+                depth += i32::from(matches!(c, b'(' | b'{')) - i32::from(matches!(c, b')' | b'}'));
+            }
+            true
         })
         .collect()
 }
@@ -486,8 +492,8 @@ pub fn render(found: &Found) -> String {
 }
 
 /// Path terms, kept apart from content terms in the index.
-pub fn path_terms(rel: &str, buf: &mut String, mut f: impl FnMut(&str)) {
-    each_term(rel.as_bytes(), buf, |t, _| f(t));
+pub fn path_terms(rel: &str, buf: &mut String, f: impl FnMut(&str, bool)) {
+    each_term(rel.as_bytes(), buf, f);
 }
 
 #[cfg(test)]

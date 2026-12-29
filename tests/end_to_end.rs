@@ -360,3 +360,56 @@ fn odd_generics_do_not_stall_definition() {
     e.ok(&["def", "Foo"]);
     assert!(t.elapsed() < Duration::from_secs(8), "{:?}", t.elapsed());
 }
+
+/// Thousands of short files that use a name must not hide the one that defines it.
+#[test]
+fn index_keeps_the_defining_file() {
+    let e = Env::new();
+    for i in 0..18_000 {
+        e.write(&format!("gen/{}/f{i}.txt", i / 500), &"filler text of an ordinary length\n".repeat(8));
+    }
+    for i in 0..2_100 {
+        e.write(&format!("use/{}/U{i}.kt", i / 500), "import a.UserProfile\nval p = userId\n");
+    }
+    let rest = "// more text about other things\n".repeat(4);
+    e.write("model/Models.kt", &format!("// UserProfile of an account\ndata class UserProfile(val id: Int)\n{rest}"));
+    e.write("model/Keys.kt", &format!("{rest}val key = \"userid\"\n{rest}"));
+    let queries: [&[&str]; 3] = [&["-n", "1", "UserProfile"], &["-n", "1", "userid"], &["def", "UserProfile"]];
+    let live: Vec<_> = queries.iter().map(|q| e.ok(q)).collect();
+    assert!(live[0].starts_with("model/Models.kt") && live[1].starts_with("model/Keys.kt"), "{live:?}");
+    e.ok(&["index"]);
+    for (q, want) in queries.iter().zip(&live) {
+        assert_eq!(&e.ok(q), want, "{q:?}");
+    }
+}
+
+#[test]
+fn definitions_after_multiline_imports_are_found() {
+    let e = Env::new();
+    e.write("a.py", "from collections import (\n    Counter, defaultdict)\n\ndef tokenize_log():\n    pass\n");
+    e.write("b.ts", "import {\n  Token,\n  Stream } from './t';\nexport function tokenizeAll() {\n  return 1;\n}\n");
+    assert!(e.ok(&["def", "tokenize_log"]).starts_with("a.py:4-5"));
+    assert!(e.ok(&["def", "tokenizeAll"]).starts_with("b.ts:4-6"));
+}
+
+#[test]
+fn owner_is_found_among_many() {
+    let e = Env::new();
+    let text: String =
+        (0..1_500).map(|i| format!("class Message{i}:\n    def serialize(self):\n        return {i}\n\n")).collect();
+    e.write("gen.py", &text);
+    assert!(e.ok(&["def", "Message1400.serialize"]).contains("return 1400"));
+}
+
+#[test]
+fn methods_beat_locals_and_macros() {
+    let e = Env::new();
+    e.write(
+        "hero.ts",
+        "class Hero {\n\tstart() {\n\t\tlet draw = true;\n\t}\n\n\tprivate draw(t: number) {\n\t\tgo();\n\t}\n}\n",
+    );
+    e.write("a.c", "#define destroy destroy_all\n");
+    e.write("b.c", "void destroy(int x)\n{\n  y();\n}\n");
+    assert!(e.ok(&["def", "Hero.draw"]).starts_with("hero.ts:6-8"));
+    assert!(e.ok(&["def", "destroy"]).starts_with("b.c:1-4"));
+}

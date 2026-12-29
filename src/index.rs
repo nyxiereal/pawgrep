@@ -3,6 +3,7 @@
 //! It stores which files contain which terms, and nothing else. Results are always scored from the files themselves,
 //! so a stale index can miss a new file but can never show old text. A full build spills sorted runs and merges them
 //! once. A refresh writes one small delta file against the untouched base.
+use crate::defs::each_defined_name;
 use crate::files::{self, read_text};
 use crate::search::{path_terms, path_weight};
 use crate::text::{Term, each_term, stem};
@@ -19,7 +20,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-const MAGIC: u64 = u64::from_le_bytes(*b"PAWGREP4");
+const MAGIC: u64 = u64::from_le_bytes(*b"PAWGREP5");
 const SLOTS: usize = 14;
 const HEADER: usize = SLOTS * 8;
 const ID_BITS: u32 = 24;
@@ -45,6 +46,14 @@ const CONTENT: u8 = 0;
 const PATH: u8 = 1;
 /// Words of the file name alone. Without them, a file named after its directory looks like all its neighbours.
 const NAME: u8 = 3;
+/// Words of the names a file defines, so that its users cannot crowd out the one file that matters.
+const DEFINED: u8 = 4;
+/// Added to a namespace for whole compound words. `userId` must not answer a search for `userid`.
+const WHOLE: u8 = 8;
+
+fn key(namespace: u8, term: &str, compound: bool) -> u64 {
+    hash(namespace + if compound { WHOLE } else { 0 }, term)
+}
 
 fn put(out: &mut Vec<u8>, mut v: u64) {
     while v >= 0x80 {
@@ -597,10 +606,13 @@ fn write_segment(root: &Path, dir: &Path, name: &str, parts: Vec<Listed>, tombs:
                 let path = String::from_utf8_lossy(&rel);
                 weight.store(path_weight(&path, false).to_bits(), Ordering::Relaxed);
                 terms.clear();
-                path_terms(&path, &mut scratch, |t| terms.push(hash(PATH, t)));
+                path_terms(&path, &mut scratch, |t, c| terms.push(key(PATH, t, c)));
                 let name = &path[path.rfind('/').map_or(0, |i| i + 1)..];
-                path_terms(name, &mut scratch, |t| terms.push(hash(NAME, t)));
-                each_term(&buf, &mut scratch, |t, _| terms.push(hash(CONTENT, t)));
+                path_terms(name, &mut scratch, |t, c| terms.push(key(NAME, t, c)));
+                each_defined_name(&buf, &path, |name| {
+                    each_term(name, &mut scratch, |t, c| terms.push(key(DEFINED, t, c)));
+                });
+                each_term(&buf, &mut scratch, |t, c| terms.push(key(CONTENT, t, c)));
                 terms.sort_unstable();
                 terms.dedup();
                 if post.len() + terms.len() > RUN_POSTINGS && !post.is_empty() {
@@ -945,7 +957,7 @@ impl Index {
             ids.iter().copied().filter(|i| tombs.binary_search(i).is_err()).collect()
         };
         let mut above = Vec::new();
-        path_terms(&String::from_utf8_lossy(&self.prefix), &mut String::new(), |t| above.push(t.to_string()));
+        path_terms(&String::from_utf8_lossy(&self.prefix), &mut String::new(), |t, c| above.push((t.to_string(), c)));
         let mut df = vec![0; terms.len()];
         let mut scores: Vec<Vec<f32>> = ranges.iter().map(|r| vec![0.0; (r.1 - r.0) as usize]).collect();
         for (t, term) in terms.iter().enumerate() {
@@ -954,12 +966,18 @@ impl Index {
                 .zip(&ranges)
                 .map(|((s, tombs), &r)| {
                     // A plain foowriter is indexed as one stemmed word in both namespaces.
-                    let fallback = term.compound.then(|| stem(&term.text)).filter(|&t| t != term.text);
-                    let matches = |t: &str| t == term.text || Some(t) == fallback;
+                    let fallback = term.compound.then(|| stem(&term.text));
+                    let matches = |t: &str, c: bool| {
+                        if c {
+                            term.compound && t == term.text
+                        } else {
+                            !term.compound && t == term.text || Some(t) == fallback
+                        }
+                    };
                     let postings = |kind| {
-                        let mut ids = s.postings(hash(kind, &term.text));
+                        let mut ids = s.postings(key(kind, &term.text, term.compound));
                         if let Some(t) = fallback {
-                            ids.extend(s.postings(hash(kind, t)));
+                            ids.extend(s.postings(key(kind, t, false)));
                             ids.sort_unstable();
                             ids.dedup();
                         }
@@ -967,7 +985,7 @@ impl Index {
                     };
                     let content = postings(CONTENT);
                     // Every file below the requested root shares its name, so only the rest of the path counts.
-                    let path = if above.iter().any(|t| matches(t)) {
+                    let path = if above.iter().any(|(t, c)| matches(t, *c)) {
                         let mut buf = String::new();
                         let (mut input, mut path) = s.paths_from(r.0);
                         (r.0..r.1)
@@ -979,19 +997,24 @@ impl Index {
                                     return false;
                                 };
                                 let mut found = false;
-                                path_terms(&String::from_utf8_lossy(rel), &mut buf, |t| found |= matches(t));
+                                path_terms(&String::from_utf8_lossy(rel), &mut buf, |t, c| found |= matches(t, c));
                                 found
                             })
                             .collect()
                     } else {
                         postings(PATH)
                     };
-                    [live(content, tombs, r), live(path, tombs, r), live(postings(NAME), tombs, r)]
+                    [
+                        live(content, tombs, r),
+                        live(path, tombs, r),
+                        live(postings(NAME), tombs, r),
+                        live(postings(DEFINED), tombs, r),
+                    ]
                 })
                 .collect();
             df[t] = lists.iter().map(|l| l[0].len()).sum();
             // One weight per term across both segments, so a refresh cannot reorder unchanged files.
-            for (kind, weight) in [(0, 1.0), (1, 0.8), (2, 0.8)] {
+            for (kind, weight) in [(0, 1.0), (1, 0.8), (2, 0.8), (3, 0.8)] {
                 let d = lists.iter().map(|l| l[kind].len()).sum::<usize>() as f32;
                 let idf = (1.0 + (total as f32 - d + 0.5).max(0.0) / (d + 0.5)).ln();
                 for ((list, scores), r) in lists.iter().zip(&mut scores).zip(&ranges) {
@@ -1027,26 +1050,30 @@ impl Index {
     /// Up to `cap` files that use `name`, files named after it or its owner first, and how many use it in total.
     /// `None` when the index does not hold names like this one.
     pub fn files_with_symbol(&self, name: &str, owner: Option<&str>, cap: usize) -> Option<(Vec<PathBuf>, usize)> {
-        let term_of = |name: &str| {
-            let mut term = String::new();
+        // The namespace-free word that stands for a name: the whole compound, or else its only part.
+        let word_of = |name: &str| {
+            let mut word: Option<(String, bool)> = None;
             each_term(name.as_bytes(), &mut String::new(), |t, compound| {
-                if compound || term.is_empty() {
-                    term = t.to_string();
+                if compound || word.is_none() {
+                    word = Some((t.to_string(), compound));
                 }
             });
-            (!term.is_empty()).then(|| hash(CONTENT, &term))
+            word
         };
-        let wanted = term_of(name)?;
+        let (word, compound) = word_of(name)?;
+        let owner_word = owner.and_then(word_of);
         let mut found: Vec<(u8, PathBuf)> = Vec::new();
         for (seg, tombs) in self.segments() {
             let (a, b) = seg.range(&self.prefix);
-            let with_owner = owner.and_then(term_of).map(|t| seg.postings(t)).unwrap_or_default();
-            for id in seg.postings(wanted) {
+            let with_owner = owner_word.as_ref().map(|(w, c)| seg.postings(key(CONTENT, w, *c))).unwrap_or_default();
+            let defined = seg.postings(key(DEFINED, &word, compound));
+            for id in seg.postings(key(CONTENT, &word, compound)) {
                 if id >= a && id < b && tombs.binary_search(&id).is_err() {
                     let path = self.full(seg, id);
                     let stem = path.file_stem().unwrap_or_default().to_string_lossy();
                     let named = stem == name || owner.is_some_and(|o| stem == o);
-                    let rank = if named { 0 } else { 1 + u8::from(with_owner.binary_search(&id).is_err()) };
+                    let missing = |ids: &[u32]| u8::from(ids.binary_search(&id).is_err());
+                    let rank = if named { 0 } else { 1 + 2 * missing(&defined) + missing(&with_owner) };
                     found.push((rank, path));
                 }
             }
