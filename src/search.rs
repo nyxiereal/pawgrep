@@ -251,7 +251,7 @@ pub fn search(root: &Path, query: &str, limit: usize, deadline: Instant) -> Resu
 }
 
 /// Marks import lines, including lists that span lines. Imports repeat names and say nothing about where work happens.
-fn import_lines(code: &[&str]) -> Vec<bool> {
+pub fn import_lines(code: &[&str]) -> Vec<bool> {
     let mut open = false;
     code.iter()
         .map(|line| {

@@ -197,10 +197,12 @@ pub fn def_strength(line: &str, start: usize, end: usize, fam: Family) -> u8 {
         && introduces(kw, &trimmed[at + kw.len()..], fam)
         && !trimmed[..at].trim_end().ends_with(['.', '(', '=', ',', '?', '&', '|'])
     {
+        // `import { type Foo, type Bar as Baz }`
+        let listed = kw == "type" && (after.is_empty() || after.starts_with([',', '}']) || after_ident == "as");
         let used_as_type = TYPE_KEYWORDS.contains(&kw)
             && (after.starts_with(['*', '&', ')', ',', '>'])
                 || !after_ident.is_empty() && !AFTER_TYPE.contains(&after_ident));
-        if !used_as_type {
+        if !used_as_type && !listed {
             return if after.starts_with(';') && !matches!(kw, "class" | "struct" | "mod" | "record" | "object")
                 || after.starts_with(';') && fam == Family::TypeFirst
             {
@@ -246,7 +248,7 @@ pub fn def_strength(line: &str, start: usize, end: usize, fam: Family) -> u8 {
 
     if past.starts_with('(') {
         match fam {
-            Family::TypeFirst | Family::Other => {
+            Family::TypeFirst => {
                 let typed = !trimmed.is_empty()
                     && (trimmed.ends_with([' ', '\t', '*', '&', '~']) || trimmed.ends_with("::"))
                     && trimmed.chars().all(|c| is_ident(c) || " \t_*&:<>,[]~@?".contains(c))
@@ -254,7 +256,7 @@ pub fn def_strength(line: &str, start: usize, end: usize, fam: Family) -> u8 {
                     && !trimmed.replace("::", "").contains(':')
                     && !words(trimmed).any(|w| NOT_TYPES.contains(&w));
                 // The return type of a C function may stand alone on the line above.
-                let alone = pre.is_empty() && !after.trim_end().ends_with([';', ',']) && fam == Family::TypeFirst;
+                let alone = pre.is_empty() && !after.trim_end().ends_with([';', ',']);
                 if typed || alone {
                     return if after.trim_end().ends_with(';') { PROTOTYPE } else { VALUE };
                 }
@@ -264,7 +266,10 @@ pub fn def_strength(line: &str, start: usize, end: usize, fam: Family) -> u8 {
                     && trimmed.chars().all(|c| is_ident(c) || " \t*#".contains(c));
                 let call = NOT_TYPES.contains(&&line[start..end])
                     || matches!(&line[start..end], "function" | "super" | "with");
-                if modifiers && !call && !pre.is_empty() && !after.trim_end().ends_with([';', ',', ')']) {
+                // Without a modifier, only the block after the parameters tells a method from a call.
+                let method =
+                    if trimmed.is_empty() { opens_block(past) } else { !after.trim_end().ends_with([';', ',', ')']) };
+                if modifiers && !call && !pre.is_empty() && method {
                     return VALUE;
                 }
             }
@@ -338,8 +343,11 @@ fn ancestors<'a>(lines: &'a [&str], at: usize) -> impl Iterator<Item = usize> + 
 pub fn enclosing(lines: &[&str], at: usize, fam: Family) -> Option<usize> {
     let is_scope = |l: usize| {
         first_defined(lines[l], fam).is_some_and(|(s, e, strength)| {
-            let value = lines[l][e..].trim_start().starts_with(['=', ';', ':'])
-                || last_word(&lines[l][..s], |w| BINDINGS.contains(&w)).is_some();
+            let after = skip_generics(&lines[l][e..]);
+            // `static int f(` is a function and `static int x =` is not.
+            let value = !after.starts_with('(')
+                && (after.starts_with(['=', ';', ':'])
+                    || last_word(&lines[l][..s], |w| BINDINGS.contains(&w)).is_some());
             strength == SCOPE || strength == VALUE && !value
         })
     };
@@ -368,7 +376,7 @@ pub fn body_end(lines: &[&str], start: usize, fam: Family) -> usize {
         let line = lines[n];
         let next = lines.get(n + 1).map_or("", |l| l.trim_start());
         let carries_on = |rest: &str| {
-            rest.starts_with(['{', '.', '=', '?', ',', '|', '&', '[', ')', '>', ':'])
+            rest.starts_with(['{', '.', '=', '?', ',', '|', '&', '[', '>', ':'])
                 || words(rest).next().is_some_and(|w| {
                     // After a C++ signature these qualify it. Elsewhere they start the next declaration.
                     let qualifier = !matches!(w, "const" | "override" | "noexcept")
@@ -402,7 +410,7 @@ pub fn body_end(lines: &[&str], start: usize, fam: Family) -> usize {
             let end = indented_end(lines, start);
             return if lines.get(end + 1).is_some_and(|l| l.trim() == "end") { end + 1 } else { end };
         }
-        let hangs = line.trim_end().ends_with(['=', ',', '&', '|', '+', '?', ':', '('])
+        let hangs = line.trim_end().ends_with(['=', '&', '|', '+', '?', ':'])
             || line.trim_end().ends_with("->")
             || line.trim_end().ends_with("=>");
         if hangs || carries_on(next) || next.starts_with("->") || next.starts_with("&&") {
@@ -431,6 +439,20 @@ fn indented_end(lines: &[&str], start: usize) -> usize {
         end = i;
     }
     end
+}
+
+/// True when a parameter list and an optional return type are followed by a block, as in a script method.
+fn opens_block(rest: &str) -> bool {
+    let mut depth = 0;
+    for (i, c) in rest.char_indices().take(4000) {
+        match c {
+            '(' => depth += 1,
+            ')' if depth == 1 => return rest[i + 1..].trim_start().starts_with(['{', ':']),
+            ')' => depth -= 1,
+            _ => {}
+        }
+    }
+    false
 }
 
 /// True when the parameter list that follows is closed by `;`, as in a header or a `native` method.
@@ -495,8 +517,9 @@ fn scan(path: &Path, rel: &str, buf: &[u8], symbol: &str, owner: Option<&str>, o
     if fam == Family::Text {
         base -= 10;
     }
+    let imports = crate::search::import_lines(&lines);
     for (n, line) in lines.iter().enumerate() {
-        if line.len() > 2000 {
+        if line.len() > 2000 || imports[n] {
             continue;
         }
         let best = find_words(line, symbol)
@@ -505,6 +528,15 @@ fn scan(path: &Path, rel: &str, buf: &[u8], symbol: &str, owner: Option<&str>, o
                 let mut s = def_strength(line, at, end, fam);
                 if s >= VALUE && is_prototype(&masked[line.as_ptr() as usize - masked.as_ptr() as usize + end..]) {
                     s = PROTOTYPE;
+                }
+                if s == 0
+                    && fam == Family::Script
+                    && at > 0
+                    && line[..at].trim().is_empty()
+                    && line[end..].trim() == "("
+                {
+                    let from = line.as_ptr() as usize - masked.as_ptr() as usize + end;
+                    s = if opens_block(&masked[from..]) { VALUE } else { 0 };
                 }
                 if s == 0
                     && fam == Family::Go
@@ -672,6 +704,10 @@ mod tests {
             ("A.java", "    public static final String TAG = \"x\";", "TAG"),
             ("A.java", "public class A extends B {", "A"),
             ("a.sh", "deploy() {", "deploy"),
+            ("a.ts", "type Foo = {", "Foo"),
+            ("a.ts", "export type Foo<T> =", "Foo"),
+            ("a.ts", "  render(): Node {", "render"),
+            ("A.java", "    private static List<Integer> ids(String a) {", "ids"),
         ] {
             assert!(strength(path, line, name) >= VALUE, "{line}");
         }
@@ -702,6 +738,13 @@ mod tests {
             ("a.c", "struct foo *bar(int x)", "foo"),
             ("a.c", "    struct foo x;", "foo"),
             ("a.py", "x = 1  # def parse(", "parse"),
+            ("a.tsx", "\ttype Foo,", "Foo"),
+            ("a.tsx", "\tuseEffect(() => {", "useEffect"),
+            ("a.ts", "  fetch(`/a/${b}`,", "fetch"),
+            ("a.ts", "  test('a', () => {", "test"),
+            ("a.rs", "    String::from_utf8(out)", "from_utf8"),
+            ("a.rs", "    std::thread::scope(|s| {", "scope"),
+            ("a.calx", "    Box::new(x)?", "new"),
         ] {
             assert_eq!(strength(path, line, name), 0, "{line}");
         }
@@ -721,6 +764,8 @@ mod tests {
             ("a.c", "int a(int x,\n      int y)\n{\n  return 1; /* } */\n}\nint b;", 4),
             ("a.kt", "val a = 1\nval b = 2", 0),
             ("a.kt", "const val A = 1\nconst val B = 2\nconst val C = 3", 0),
+            ("a.kt", "    val a: Int,\n    val b: Int,\n) {\n  x\n}", 0),
+            ("a.go", "\tMax = 5\n)\nfunc a() {}", 0),
             ("a.kt", "abstract fun a(): Int\noverride fun b() = 1", 0),
             ("a.cc", "int A::size()\n    const\n{\n  return 1;\n}\nint x;", 4),
             (
@@ -745,5 +790,8 @@ mod tests {
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(enclosing(&lines, 4, Family::Kotlin), Some(0));
         assert_eq!(enclosing(&lines, 9, Family::Kotlin), Some(6));
+        let java = ["class A {", "  static final int X = 1;", "  private static int f(int a) {", "    use(a);", "  }"];
+        assert_eq!(enclosing(&java, 3, Family::TypeFirst), Some(2));
+        assert_eq!(enclosing(&java, 1, Family::TypeFirst), Some(0));
     }
 }
