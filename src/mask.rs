@@ -49,6 +49,7 @@ pub fn mask(text: &str, path: &str) -> String {
         ext,
         "py" | "pyi" | "kt" | "kts" | "java" | "scala" | "swift" | "groovy" | "dart" | "ex" | "exs" | "jl"
     );
+    let templates = matches!(ext, "kt" | "kts" | "dart" | "groovy");
     let b = text.as_bytes();
     let mut out = b.to_vec();
     let mut i = 0;
@@ -66,6 +67,10 @@ pub fn mask(text: &str, path: &str) -> String {
         } else if hash && c == b'#' && (i == 0 || b[i - 1].is_ascii_whitespace()) {
             let e = line_end(b, i);
             (i, e, e)
+        } else if templates && (c == b'"' || c == b'\'' && ext == "dart") {
+            let width = quote_width(b, i);
+            let e = template_end(b, i, width);
+            (i + width, if width == 3 { e + 3 } else { e }, e + width)
         } else if triple && quote && next == c && b.get(i + 2) == Some(&c) {
             let e = find(b, i + 3, &[c; 3]).unwrap_or(b.len());
             // The closing quotes may sit left of the code, so they must not look like the end of a block.
@@ -79,7 +84,11 @@ pub fn mask(text: &str, path: &str) -> String {
             let e = string_end(b, i, ext == "rs" || fam == Family::Shell);
             (i + 1, e, e + 1)
         } else if c == b'`' && matches!(fam, Family::Script | Family::Go) {
-            let e = template_end(b, i, fam == Family::Script);
+            let e = if fam == Family::Go {
+                memchr::memchr(c, &b[i + 1..]).map_or(b.len(), |at| i + 1 + at)
+            } else {
+                template_end(b, i, 1)
+            };
             (i + 1, e, e + 1)
         } else if c == b'\'' {
             // A character such as '{'. Anything else is a Rust lifetime or an apostrophe.
@@ -152,35 +161,58 @@ fn string_end(b: &[u8], open: usize, multiline: bool) -> usize {
     b.len()
 }
 
-/// Where a backtick string closes, stepping over `${...}` and any strings nested in it.
-fn template_end(b: &[u8], open: usize, nested: bool) -> usize {
-    // One entry per open `${`, holding its brace depth. The text of a template is on top when `text` is true.
-    let mut depths: Vec<u32> = Vec::new();
-    let mut text = true;
-    let mut i = open + 1;
+fn quote_width(b: &[u8], i: usize) -> usize {
+    if b[i] != b'`' && b[i..].starts_with(&[b[i]; 3]) { 3 } else { 1 }
+}
+
+/// Track nested templates iteratively so deeply nested input cannot overflow the call stack.
+fn template_end(b: &[u8], open: usize, mut width: usize) -> usize {
+    let quote = b[open];
+    // Each expression remembers the enclosing delimiter width and its own brace depth.
+    let mut expressions = Vec::new();
+    let mut i = open + width;
     while i < b.len() {
-        match (text, b[i]) {
-            (true, b'\\') if nested => i += 1,
-            (true, b'`') if depths.is_empty() => return i,
-            (true, b'`') => text = false,
-            (true, b'$') if nested && b.get(i + 1) == Some(&b'{') => {
-                depths.push(0);
-                text = false;
+        let c = b[i];
+        if width != 0 {
+            if c == b'\\' && width == 1 {
+                i += 2;
+            } else if c == b'$' && b.get(i + 1) == Some(&b'{') {
+                expressions.push((width, 0usize));
+                width = 0;
+                i += 2;
+            } else if c == quote && (width == 1 || quote_width(b, i) == 3) || c == b'\n' && width == 1 && quote != b'`'
+            {
+                if expressions.is_empty() {
+                    return i;
+                }
+                i += width;
+                width = 0;
+            } else {
                 i += 1;
             }
-            (false, b'{') => *depths.last_mut().unwrap_or(&mut 0) += 1,
-            (false, b'}') => match depths.last_mut() {
-                Some(0) | None => {
-                    depths.pop();
-                    text = true;
+        } else if let Some((outer, depth)) = expressions.last_mut() {
+            match c {
+                b'{' => *depth += 1,
+                b'}' if *depth == 0 => {
+                    width = *outer;
+                    expressions.pop();
                 }
-                Some(d) => *d -= 1,
-            },
-            (false, b'`') => text = true,
-            (false, b'"' | b'\'') => i = string_end(b, i, false),
-            _ => {}
+                b'}' => *depth -= 1,
+                c if c == quote => {
+                    width = quote_width(b, i);
+                    i += width;
+                    continue;
+                }
+                b'"' | b'\'' => i = string_end(b, i, false),
+                b'/' if b.get(i + 1) == Some(&b'/') => i = line_end(b, i),
+                b'/' if b.get(i + 1) == Some(&b'*') => {
+                    i = comment_end(b, i + 2, quote != b'`');
+                    continue;
+                }
+                _ => {}
+            }
+            i += 1;
         }
-        i += 1;
     }
     b.len()
 }
@@ -204,6 +236,21 @@ mod tests {
         check("a.kt", "\"\"\"\n\"}\n\"\"\" }", "\"\"\"\n  \n    }");
         check("a.js", "it's {\n'x}'", "it'   \n'  '");
         check("a.md", "it's {", "it's {");
+    }
+
+    #[test]
+    fn expressions_can_span_lines_inside_templates() {
+        for path in ["a.kt", "a.kts", "a.dart", "a.groovy"] {
+            for quote in ["\"", "\"\"\""] {
+                let text =
+                    format!("{quote}${{format(\n  \"${{if (x) \"}}\" else \"{{\"}}\", // }}\n)}}{quote} + after");
+                let masked = mask(&text, path);
+                assert!(masked.ends_with(" + after"), "{path}: {masked}");
+                assert!(!masked.contains(['{', '}', '(', ')']), "{path}: {masked}");
+                assert_eq!(masked.lines().count(), 3);
+            }
+            check(path, "\"oops\nnext()", "\"    \nnext()");
+        }
     }
 
     #[test]
