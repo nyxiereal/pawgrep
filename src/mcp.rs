@@ -70,11 +70,9 @@ pub fn serve() -> io::Result<()> {
     let cwd = Arc::new(std::env::current_dir()?);
     let out = Arc::new(Mutex::new(io::stdout()));
     let mut calls: Vec<std::thread::JoinHandle<()>> = Vec::new();
-    for line in io::stdin().lock().split(b'\n') {
-        let line = line?;
-        if line.trim_ascii().is_empty() {
-            continue;
-        }
+    let mut input = io::stdin().lock();
+    let mut line = Vec::new();
+    while daemon::read_request(&mut input, &mut line)? != 0 {
         let write = {
             let out = out.clone();
             move |v: Value| {
@@ -83,6 +81,14 @@ pub fn serve() -> io::Result<()> {
                 let _ = writeln!(o, "{v}").and_then(|()| o.flush());
             }
         };
+        if line.len() > daemon::MAX_REQUEST {
+            write(respond(&Value::Null, Err((-32600, daemon::TOO_LARGE.into()))));
+            input.skip_until(b'\n')?;
+            continue;
+        }
+        if line.trim_ascii().is_empty() {
+            continue;
+        }
         let msg: Value = match serde_json::from_slice(&line) {
             Ok(m) => m,
             Err(e) => {
