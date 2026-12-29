@@ -36,6 +36,7 @@ pub fn socket_path() -> PathBuf {
 
 /// Run one tool call in this process.
 pub fn run(tool: &str, args: &Value, cwd: &Path) -> Result<String, String> {
+    let _slot = Slot::take();
     let text = |k: &str| args.get(k).and_then(Value::as_str);
     let need = |k: &str| text(k).filter(|s| !s.trim().is_empty()).ok_or(format!("{k} is required"));
     let deadline = Instant::now() + TIME_LIMIT;
@@ -57,7 +58,6 @@ pub fn run(tool: &str, args: &Value, cwd: &Path) -> Result<String, String> {
 
 #[derive(Default)]
 struct State {
-    running: usize,
     open: usize,
     retiring: bool,
     last: Option<Instant>,
@@ -68,7 +68,6 @@ struct Shared {
     /// systemd holds the socket and starts a new daemon after this one exits.
     activated: bool,
     state: Mutex<State>,
-    freed: Condvar,
 }
 
 impl Shared {
@@ -90,11 +89,25 @@ impl Drop for Open {
     }
 }
 
-struct Slot<'a>(&'a Shared);
-impl Drop for Slot<'_> {
+/// Searches running in this process. The daemon and a relay without a daemon share this limit.
+static RUNNING: Mutex<usize> = Mutex::new(0);
+static FREED: Condvar = Condvar::new();
+
+struct Slot;
+impl Slot {
+    fn take() -> Self {
+        let mut n = RUNNING.lock().unwrap_or_else(PoisonError::into_inner);
+        while *n >= SLOTS {
+            n = FREED.wait(n).unwrap_or_else(PoisonError::into_inner);
+        }
+        *n += 1;
+        Self
+    }
+}
+impl Drop for Slot {
     fn drop(&mut self) {
-        self.0.lock().running -= 1;
-        self.0.freed.notify_one();
+        *RUNNING.lock().unwrap_or_else(PoisonError::into_inner) -= 1;
+        FREED.notify_one();
     }
 }
 
@@ -105,20 +118,15 @@ fn answer(shared: &Shared, stream: &UnixStream) -> io::Result<()> {
     BufReader::new(stream.take(MAX_REQUEST)).read_line(&mut line)?;
     let result = match serde_json::from_str::<Value>(&line) {
         // The request goes back unanswered and the caller retries against the new binary.
-        Ok(req) if shared.activated && req["build"].as_u64().is_some_and(|b| b > build_time()) => {
-            let mut w = stream;
-            w.write_all(b"{\"stale\":true}\n")?;
+        Ok(req)
+            if shared.activated
+                && (shared.lock().retiring || req["build"].as_u64().is_some_and(|b| b > build_time())) =>
+        {
             shared.lock().retiring = true;
-            return Ok(());
+            let mut w = stream;
+            return w.write_all(b"{\"stale\":true}\n");
         }
         Ok(req) => {
-            let mut s = shared.lock();
-            while s.running >= SLOTS {
-                s = shared.freed.wait(s).unwrap_or_else(PoisonError::into_inner);
-            }
-            s.running += 1;
-            drop(s);
-            let _slot = Slot(shared);
             let cwd = PathBuf::from(req["cwd"].as_str().unwrap_or("/"));
             let tool = req["tool"].as_str().unwrap_or("").to_string();
             std::panic::catch_unwind(|| run(&tool, &req["args"], &cwd))
@@ -190,10 +198,10 @@ pub fn serve() -> io::Result<()> {
     }
 }
 
-/// Ask the daemon, or do the work here when no daemon is reachable.
+/// Ask the daemon, or do the work here when no daemon answers. A search changes nothing, so repeating it is safe.
 pub fn call(tool: &str, args: &Value, cwd: &Path) -> Result<String, String> {
-    let Ok(stream) = UnixStream::connect(socket_path()) else { return run(tool, args, cwd) };
     let ask = || -> io::Result<Value> {
+        let stream = UnixStream::connect(socket_path())?;
         stream.set_read_timeout(Some(Duration::from_secs(90)))?;
         let req = json!({"tool": tool, "args": args, "cwd": cwd, "build": build_time()});
         (&stream).write_all(format!("{req}\n").as_bytes())?;
@@ -201,17 +209,19 @@ pub fn call(tool: &str, args: &Value, cwd: &Path) -> Result<String, String> {
         BufReader::new(&stream).read_line(&mut line)?;
         Ok(serde_json::from_str(&line)?)
     };
-    // A search changes nothing, so any daemon trouble is answered by doing the work here.
-    let reply = match ask() {
-        Ok(r) if r["stale"] != true => r,
-        Ok(_) => return run(tool, args, cwd),
-        Err(e) => {
-            eprintln!("pawgrep daemon: {e}, searching without it");
-            return run(tool, args, cwd);
+    // An outdated daemon finishes its searches and exits, and then systemd starts the new one.
+    let patience = Instant::now() + TIME_LIMIT + Duration::from_secs(2);
+    while let Ok(reply) = ask() {
+        if reply["stale"] != true {
+            return match reply["ok"].as_str() {
+                Some(t) => Ok(t.to_string()),
+                None => Err(reply["error"].as_str().unwrap_or("bad reply from the pawgrep daemon").to_string()),
+            };
         }
-    };
-    match reply["ok"].as_str() {
-        Some(t) => Ok(t.to_string()),
-        None => Err(reply["error"].as_str().unwrap_or("bad reply from the pawgrep daemon").to_string()),
+        if Instant::now() > patience {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
     }
+    run(tool, args, cwd)
 }

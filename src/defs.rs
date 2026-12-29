@@ -1,6 +1,7 @@
 //! Finding where a symbol is defined, using line shape instead of a parser per language.
 use crate::files::{self, read_text};
 use crate::index::Index;
+use crate::mask::{Family, family, mask};
 use crate::text::is_word;
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
@@ -19,10 +20,8 @@ const KEYWORDS: &[&str] = &[
     "interface",
     "object",
     "type",
-    "typedef",
     "module",
     "mod",
-    "macro",
     "macro_rules",
     "record",
     "union",
@@ -30,19 +29,35 @@ const KEYWORDS: &[&str] = &[
     "protocol",
     "extension",
     "typealias",
-    "annotation",
     "defmodule",
     "defp",
     "sub",
     "proc",
-    "procedure",
-    "package",
     "message",
     "service",
     "actor",
-    "extend",
+    "concept",
+    "rpc",
 ];
-const BINDINGS: &[&str] = &["const", "static", "val", "var", "let", "final", "local", "constexpr", "export"];
+/// Keywords C also uses in front of a type name, as in `struct foo *bar(void)`.
+const TYPE_KEYWORDS: &[&str] = &["struct", "enum", "union", "class"];
+const AFTER_TYPE: &[&str] = &[
+    "where",
+    "extends",
+    "final",
+    "implements",
+    "with",
+    "derives",
+    "permits",
+    "sealed",
+    "private",
+    "constructor",
+    "internal",
+];
+const BINDINGS: &[&str] =
+    &["const", "static", "val", "var", "let", "final", "local", "constexpr", "export", "mut", "lateinit", "readonly"];
+const METHOD_WORDS: &[&str] =
+    &["async", "static", "public", "private", "protected", "readonly", "get", "set", "override", "abstract", "declare"];
 const NOT_TYPES: &[&str] = &[
     "return",
     "new",
@@ -80,121 +95,204 @@ const NOT_TYPES: &[&str] = &[
     "typeof",
     "sizeof",
     "catch",
+    "package",
+    "extends",
+    "implements",
 ];
-/// Keywords C also uses in front of a type name, as in `struct foo *bar(void)`.
-const TYPE_KEYWORDS: &[&str] = &["struct", "enum", "union", "class"];
-const AFTER_TYPE: &[&str] = &["where", "extends", "final", "implements", "with", "derives", "permits", "sealed"];
+/// A line that starts like this carries on the definition above it.
+const CONTINUES: &[&str] =
+    &["where", "throws", "extends", "implements", "else", "catch", "finally", "noexcept", "const", "override", "with"];
 const MAX_BODY_LINES: usize = 80;
 const MAX_BODY_BYTES: usize = 5000;
 const MAX_LINE: usize = 240;
 
-fn words(s: &str) -> impl DoubleEndedIterator<Item = &str> {
-    s.split(|c: char| !(c.is_alphanumeric() || c == '_')).filter(|w| !w.is_empty())
+/// `definition` prefers the strongest line. These also mark what can label a search result.
+const PROTOTYPE: u8 = 1;
+const LOCAL: u8 = 2;
+const VALUE: u8 = 3;
+const SCOPE: u8 = 4;
+
+fn is_ident(c: char) -> bool {
+    c.is_alphanumeric() || c == '_' || c == '$'
 }
 
-/// How strongly `line[start..end]` looks like a definition: 0 is a use, 1 a prototype, 4 a type or function.
-pub fn def_strength(line: &str, start: usize, end: usize) -> u8 {
+fn words(s: &str) -> impl DoubleEndedIterator<Item = &str> {
+    s.split(|c| !is_ident(c)).filter(|w| !w.is_empty())
+}
+
+/// `s` without one leading `<...>` group.
+fn skip_generics(s: &str) -> &str {
+    let t = s.trim_start();
+    if !t.starts_with('<') {
+        return t;
+    }
+    let mut depth = 0;
+    for (i, c) in t.char_indices() {
+        match c {
+            '<' => depth += 1,
+            '>' if !t[..i].ends_with(['-', '=']) => {
+                depth -= 1;
+                if depth == 0 {
+                    return t[i + 1..].trim_start();
+                }
+            }
+            _ => {}
+        }
+    }
+    t
+}
+
+/// The last word of `s` that satisfies `f`, with its offset.
+fn last_word(s: &str, f: impl Fn(&str) -> bool) -> Option<(usize, &str)> {
+    let w = words(s).rev().find(|w| f(w))?;
+    Some((w.as_ptr() as usize - s.as_ptr() as usize, w))
+}
+
+/// True when nothing but generics, a receiver or a macro name stands between a keyword and the name it defines.
+fn introduces(keyword: &str, gap: &str, fam: Family) -> bool {
+    if !gap.starts_with([' ', '\t', '!', '*', '<', '(']) {
+        return false;
+    }
+    let mut rest = skip_generics(gap.trim_start_matches(['!', '*']));
+    if fam == Family::Go && keyword == "func" && rest.starts_with('(') {
+        return rest.split_once(')').is_some_and(|(_, r)| r.trim().is_empty());
+    }
+    rest = rest.trim_end();
+    if matches!(keyword, "fun" | "func" | "function" | "def") && rest.ends_with('.') {
+        // `fun List<T>.name`, `def self.name`
+        return !rest.contains(['(', '=', '{', ';']);
+    }
+    if TYPE_KEYWORDS.contains(&keyword) {
+        // `class EXPORT Name`
+        return rest.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_');
+    }
+    rest.is_empty()
+}
+
+/// How strongly `line[start..end]` looks like a definition, where `line` has its strings and comments blanked.
+/// 0 is a use and `SCOPE` is a type or function.
+pub fn def_strength(line: &str, start: usize, end: usize, fam: Family) -> u8 {
     let (Some(pre), Some(post)) = (line.get(..start), line.get(end..)) else { return 0 };
     let trimmed = pre.trim_start();
-    if let Some(d) = trimmed.strip_prefix('#') {
-        return if d.trim() == "define" { 4 } else { 0 };
+    if let Some(d) = trimmed.strip_prefix('#')
+        && !d.starts_with('[')
+    {
+        return if d.trim() == "define" { SCOPE } else { 0 };
     }
-    if ["//", "/*", "*", "--", ";;", "<!--"].iter().any(|c| trimmed.starts_with(c)) || pre.contains("//") {
-        return 0;
-    }
-    // `use foo::{Bar}` and `import type { Bar }` bring a name in, they do not define it.
-    let first = words(trimmed).next().unwrap_or("");
-    if NOT_TYPES.contains(&first) {
+    // `use foo::{Bar}` and `return bar(x)` start with a word that rules a definition out.
+    if words(trimmed).next().is_some_and(|w| NOT_TYPES.contains(&w)) {
         return 0;
     }
     let after = post.trim_start();
-    let keyword = words(trimmed).find(|w| KEYWORDS.contains(w));
-    if let Some(kw) = keyword
-        && let Some(at) = find_word(trimmed, kw)
+    let after_ident = after.split(|c| !is_ident(c)).next().unwrap_or("");
+    let past = skip_generics(post);
+    // The name is a receiver or a path segment, not what the line defines.
+    if past.starts_with(['.', '?']) && !past.starts_with("...") || after.starts_with("::") && !after.starts_with("::<")
     {
-        let gap = &trimmed[at + kw.len()..];
-        let before = trimmed[..at].trim_end();
-        // Text between the keyword and the name may hold generics or a receiver, nothing else.
-        let receiver = match gap.trim_start().strip_prefix('(') {
-            Some(r) => r.split_once(')').is_some_and(|(_, rest)| rest.trim().is_empty()),
-            None => !gap.contains(['(', '{', '=', ',', ';', '"', '\'']) && !gap.trim_end().ends_with(':'),
-        };
-        // `.` straight after the name means the name is a receiver or package segment.
-        let used = after.starts_with('.') || (after.starts_with("::") && !post.starts_with("::<"));
-        let type_use = TYPE_KEYWORDS.contains(&kw) && {
-            let next = after.split(|c: char| !(c.is_alphanumeric() || c == '_')).next().unwrap_or("");
-            let named = words(gap).any(|w| !KEYWORDS.contains(&w));
-            gap.contains(['*', '&'])
-                || after.starts_with(['*', '&'])
-                || (named && after.starts_with('('))
-                || (!next.is_empty() && !AFTER_TYPE.contains(&next))
-        };
-        if receiver
-            && !type_use
-            && gap.starts_with([' ', '\t', '!'])
-            && !before.ends_with(['.', '(', '=', ',', '"'])
-            && !used
+        return 0;
+    }
+
+    if let Some((at, kw)) = last_word(trimmed, |w| KEYWORDS.contains(&w))
+        && introduces(kw, &trimmed[at + kw.len()..], fam)
+        && !trimmed[..at].trim_end().ends_with(['.', '(', '=', ',', '?', '&', '|'])
+    {
+        let used_as_type = TYPE_KEYWORDS.contains(&kw)
+            && (after.starts_with(['*', '&', ')', ',', '>'])
+                || !after_ident.is_empty() && !AFTER_TYPE.contains(&after_ident));
+        if !used_as_type {
+            return if after.starts_with(';') && !matches!(kw, "class" | "struct" | "mod" | "record" | "object")
+                || after.starts_with(';') && fam == Family::TypeFirst
+            {
+                PROTOTYPE
+            } else {
+                SCOPE
+            };
+        }
+    }
+    if trimmed.starts_with("typedef ") && (after.starts_with(';') || trimmed.ends_with("(*") && after.starts_with(')'))
+    {
+        return SCOPE;
+    }
+
+    let shallow = |s: u8| if pre.len() - trimmed.len() <= 4 { s } else { LOCAL.min(s) };
+    let bound = last_word(trimmed, |w| BINDINGS.contains(&w));
+    if let Some((at, w)) = bound {
+        let gap = &trimmed[at + w.len()..];
+        // `val Context.store` binds an extension property.
+        let direct = gap.trim().is_empty()
+            || fam == Family::Kotlin && gap.trim_end().ends_with('.') && !gap.contains(['=', '(', ':']);
+        let typed = fam == Family::Go || after_ident.is_empty() || after_ident == "by";
+        if direct
+            && gap.starts_with([' ', '\t'])
+            && typed
+            && !after.is_empty()
+            && !after.starts_with(['(', ')', '*', '&', '>', '{', '['])
         {
-            return if after.starts_with(';') { 1 } else { 4 };
+            return shallow(VALUE);
+        }
+        // `public static final String NAME = ...`
+        let plain =
+            gap.chars().all(|c| is_ident(c) || " \t*&<>,[]".contains(c)) && gap.ends_with([' ', '\t', '*', '&']);
+        if fam == Family::TypeFirst
+            && plain
+            && !gap.trim().is_empty()
+            && after.starts_with(['=', ';', '['])
+            && !after.starts_with("==")
+        {
+            return shallow(VALUE);
         }
     }
-    if words(trimmed).next_back().is_some_and(|w| BINDINGS.contains(&w)) && trimmed.ends_with([' ', '\t']) {
-        return if pre.len() - trimmed.len() <= 4 { 3 } else { 2 };
-    }
-    let binds = words(trimmed).any(|w| BINDINGS.contains(&w));
-    if binds && !trimmed.contains(['=', '(', '"']) && (after.starts_with('=') || after.starts_with(':')) {
-        return 3;
-    }
-    let tail = post.trim_end();
-    if after.starts_with('(') {
-        let typed = !trimmed.is_empty()
-            && (trimmed.ends_with([' ', '\t', '*', '&']) || trimmed.ends_with("::"))
-            && trimmed.chars().all(|c| c.is_alphanumeric() || " \t_*&:<>,[]~@?".contains(c))
-            // A lone colon introduces a supertype or an annotation, not a return type.
-            && !trimmed.replace("::", "").contains(':')
-            && !words(trimmed).any(|w| NOT_TYPES.contains(&w));
-        if typed {
-            return if tail.ends_with(';') { 1 } else { 3 };
+
+    if past.starts_with('(') {
+        match fam {
+            Family::TypeFirst | Family::Other => {
+                let typed = !trimmed.is_empty()
+                    && (trimmed.ends_with([' ', '\t', '*', '&', '~']) || trimmed.ends_with("::"))
+                    && trimmed.chars().all(|c| is_ident(c) || " \t_*&:<>,[]~@?".contains(c))
+                    // A lone colon introduces a supertype or an annotation, not a return type.
+                    && !trimmed.replace("::", "").contains(':')
+                    && !words(trimmed).any(|w| NOT_TYPES.contains(&w));
+                // The return type of a C function may stand alone on the line above.
+                let alone = pre.is_empty() && !after.trim_end().ends_with([';', ',']) && fam == Family::TypeFirst;
+                if typed || alone {
+                    return if after.trim_end().ends_with(';') { PROTOTYPE } else { VALUE };
+                }
+            }
+            Family::Script => {
+                let modifiers = words(trimmed).all(|w| METHOD_WORDS.contains(&w))
+                    && trimmed.chars().all(|c| is_ident(c) || " \t*#".contains(c));
+                let call = NOT_TYPES.contains(&&line[start..end])
+                    || matches!(&line[start..end], "function" | "super" | "with");
+                if modifiers && !call && !pre.is_empty() && !after.trim_end().ends_with([';', ',', ')']) {
+                    return VALUE;
+                }
+            }
+            Family::Shell if trimmed.is_empty() && after.starts_with("()") => return SCOPE,
+            _ => {}
         }
-        // A method in a JavaScript or TypeScript class body.
-        if trimmed.is_empty() && tail.ends_with('{') && !NOT_TYPES.contains(&&line[start..end]) {
-            return 2;
+    }
+    if pre.is_empty() && (after.starts_with('=') && !after.starts_with("==") || after.starts_with(":=")) {
+        return LOCAL;
+    }
+    if fam == Family::Script && trimmed.is_empty() {
+        let value = after.trim_start_matches([':', '=']).trim_start();
+        if after.starts_with([':', '='])
+            && (value.starts_with("function") || value.starts_with("async") || after.contains("=>"))
+        {
+            return LOCAL;
         }
-    }
-    let assigned = after.starts_with('=') && !after.starts_with("==");
-    if trimmed.is_empty() && (assigned || after.starts_with(":=")) {
-        return if pre.is_empty() { 2 } else { 0 };
-    }
-    if trimmed.is_empty() && after.starts_with(':') && (after.contains("function") || after.contains("=>")) {
-        return 2;
     }
     0
 }
 
-/// The name defined on this line, if the line looks like a definition worth using as a label.
-pub fn defined_name(line: &str) -> Option<(usize, usize)> {
-    name_with_strength(line).map(|(s, e, _)| (s, e))
-}
-
-/// The function or type that encloses `lines[at]`, or `at` itself when it starts one.
-pub fn enclosing(lines: &[&str], at: usize) -> Option<usize> {
-    let depth = indent(lines[at]);
-    let is_scope = |l: usize| {
-        name_with_strength(lines[l]).is_some_and(|(s, _, strength)| {
-            strength >= 3
-                && !words(&lines[l][..s]).any(|w| BINDINGS.contains(&w) && !matches!(w, "static" | "final" | "export"))
-        })
-    };
-    (at.saturating_sub(400)..=at).rev().find(|&l| (l == at || indent(lines[l]) < depth) && is_scope(l))
-}
-
-fn name_with_strength(line: &str) -> Option<(usize, usize, u8)> {
+/// The first name `line` defines, its end and its strength, if it is worth using as a label.
+fn first_defined(line: &str, fam: Family) -> Option<(usize, usize, u8)> {
     if line.len() > 400 {
         return None;
     }
     let b = line.as_bytes();
     let mut i = 0;
-    for _ in 0..10 {
+    for _ in 0..12 {
         while i < b.len() && !is_word(b[i]) {
             i += 1;
         }
@@ -207,8 +305,8 @@ fn name_with_strength(line: &str) -> Option<(usize, usize, u8)> {
         }
         let word = &line[start..i];
         if !KEYWORDS.contains(&word) && !NOT_TYPES.contains(&word) && !BINDINGS.contains(&word) {
-            let strength = def_strength(line, start, i);
-            if strength >= 3 {
+            let strength = def_strength(line, start, i, fam);
+            if strength >= VALUE {
                 return Some((start, i, strength));
             }
         }
@@ -216,80 +314,101 @@ fn name_with_strength(line: &str) -> Option<(usize, usize, u8)> {
     None
 }
 
-fn find_word(hay: &str, word: &str) -> Option<usize> {
+pub fn defined_name(line: &str, fam: Family) -> Option<(usize, usize)> {
+    first_defined(line, fam).map(|(s, e, _)| (s, e))
+}
+
+/// Lines whose blocks contain `at`, from the inside out. `lines` must be masked.
+fn ancestors<'a>(lines: &'a [&str], at: usize) -> impl Iterator<Item = usize> + 'a {
+    let mut min = indent(lines[at]);
+    (at.saturating_sub(5000)..at).rev().filter(move |&l| {
+        let t = lines[l].trim_start();
+        if t.is_empty() || t.starts_with('#') || indent(lines[l]) >= min {
+            return false;
+        }
+        // `) {` closes a signature whose first line has the same indent, so that line must still count.
+        let tail = t.starts_with([')', '{', ']']);
+        min = indent(lines[l]) + usize::from(tail);
+        !tail
+    })
+}
+
+/// The function or type that encloses `lines[at]`, or `at` itself when it starts one.
+pub fn enclosing(lines: &[&str], at: usize, fam: Family) -> Option<usize> {
+    let is_scope = |l: usize| {
+        first_defined(lines[l], fam).is_some_and(|(s, e, strength)| {
+            let value = lines[l][e..].trim_start().starts_with(['=', ';', ':'])
+                || last_word(&lines[l][..s], |w| BINDINGS.contains(&w)).is_some();
+            strength == SCOPE || strength == VALUE && !value
+        })
+    };
+    if is_scope(at) { Some(at) } else { ancestors(lines, at).find(|&l| is_scope(l)) }
+}
+
+fn find_words<'a>(hay: &'a str, word: &'a str) -> impl Iterator<Item = usize> + 'a {
     let b = hay.as_bytes();
     hay.match_indices(word)
         .map(|(i, _)| i)
-        .find(|&i| (i == 0 || !is_word(b[i - 1])) && b.get(i + word.len()).is_none_or(|&c| !is_word(c)))
+        .filter(move |&i| (i == 0 || !is_word(b[i - 1])) && b.get(i + word.len()).is_none_or(|&c| !is_word(c)))
 }
 
 fn indent(line: &str) -> usize {
     line.len() - line.trim_start().len()
 }
 
-/// Last line (inclusive) of the definition that starts at `start`.
-pub fn body_end(lines: &[&str], start: usize) -> usize {
-    let mut depth = 0i32;
-    let mut parens = 0i32;
-    let mut opened = false;
-    let head = lines[start].trim_end();
-    if head.ends_with('\\') {
-        return (start..lines.len()).find(|&i| !lines[i].trim_end().ends_with('\\')).unwrap_or(lines.len() - 1);
+/// Last line (inclusive) of the definition that starts at `start`. `lines` must be masked.
+pub fn body_end(lines: &[&str], start: usize, fam: Family) -> usize {
+    let last = lines.len() - 1;
+    if lines[start].trim_start().starts_with("#define") {
+        return (start..lines.len()).find(|&i| !lines[i].trim_end().ends_with('\\')).unwrap_or(last);
     }
-    for (n, line) in lines.iter().enumerate().skip(start).take(5000) {
-        let b = line.as_bytes();
-        let mut quote = 0u8;
-        let mut i = 0;
-        while i < b.len() {
-            let c = b[i];
-            if quote != 0 {
-                match c {
-                    b'\\' => i += 1,
-                    _ if c == quote => quote = 0,
-                    _ => {}
-                }
-                i += 1;
-                continue;
-            }
+    let mut open: Vec<u8> = Vec::new();
+    for n in start..lines.len().min(start + 5000) {
+        let line = lines[n];
+        let next = lines.get(n + 1).map_or("", |l| l.trim_start());
+        let carries_on = |rest: &str| {
+            rest.starts_with(['{', '.', '=', '?', ',', '|', '&', '[', ')', '>', ':'])
+                || words(rest).next().is_some_and(|w| CONTINUES.contains(&w) && rest.starts_with(w))
+        };
+        for (i, &c) in line.as_bytes().iter().enumerate() {
             match c {
-                b'"' | b'`' => quote = c,
-                // Char literals such as '{'. A lone quote is a Rust lifetime or an apostrophe.
-                b'\'' if b.get(i + 2) == Some(&b'\'') => i += 2,
-                b'\'' if b.get(i + 1) == Some(&b'\\') && b.get(i + 3) == Some(&b'\'') => i += 3,
-                b'/' if b.get(i + 1) == Some(&b'/') => break,
-                b'(' | b'[' => parens += 1,
-                b')' | b']' => parens -= 1,
-                b'{' => {
-                    depth += 1;
-                    opened = true;
+                b'(' | b'[' | b'{' => open.push(c),
+                b')' | b']' => {
+                    open.pop();
                 }
-                b'}' => {
-                    depth -= 1;
-                    if opened && depth <= 0 {
+                b'}' if open.pop() == Some(b'{') && open.is_empty() => {
+                    // `}` can also end an inline type, or a lambda in the middle of an expression.
+                    let rest = line[i + 1..].trim_start();
+                    let next_chains = next.starts_with(['.', '?'])
+                        || ["else", "catch", "finally"].iter().any(|w| next.starts_with(w));
+                    if !(carries_on(rest) || rest.is_empty() && next_chains) {
                         return n;
                     }
                 }
-                b';' if !opened && parens <= 0 => return n,
+                b';' if open.is_empty() => return n,
                 _ => {}
             }
-            i += 1;
         }
-        if opened || parens > 0 {
+        if !open.is_empty() {
             continue;
         }
-        // No brace so far. The next line decides between an indented body and a one-line definition.
-        let Some(next) = lines.get(n + 1) else { return n };
-        let t = next.trim_start();
-        let continues =
-            t.starts_with(['{', '.', ':', '=', '?', ')']) || t.starts_with("where") || t.starts_with("throws");
-        if !continues && !t.is_empty() && indent(next) <= indent(lines[start]) {
-            return n;
+        if fam == Family::Indented {
+            let end = indented_end(lines, start);
+            return if lines.get(end + 1).is_some_and(|l| l.trim() == "end") { end + 1 } else { end };
         }
-        if t.is_empty() || line.trim_end().ends_with(':') {
-            return indented_end(lines, start);
+        let hangs = line.trim_end().ends_with(['=', ',', '&', '|', '+', '?', ':', '('])
+            || line.trim_end().ends_with("->")
+            || line.trim_end().ends_with("=>");
+        if hangs || carries_on(next) || next.starts_with("->") || next.starts_with("&&") {
+            continue;
         }
+        return if indent(lines.get(n + 1).unwrap_or(&"")) > indent(lines[start]) {
+            indented_end(lines, start)
+        } else {
+            n
+        };
     }
-    if opened { (start + MAX_BODY_LINES).min(lines.len() - 1) } else { indented_end(lines, start) }
+    indented_end(lines, start)
 }
 
 fn indented_end(lines: &[&str], start: usize) -> usize {
@@ -299,7 +418,8 @@ fn indented_end(lines: &[&str], start: usize) -> usize {
         if l.trim().is_empty() {
             continue;
         }
-        if indent(l) <= base {
+        // A closing bracket at the starting indent ends the signature, not the body.
+        if indent(l) < base || indent(l) == base && !l.trim_start().starts_with([')', ']']) {
             break;
         }
         end = i;
@@ -307,11 +427,47 @@ fn indented_end(lines: &[&str], start: usize) -> usize {
     end
 }
 
+/// True when the parameter list that follows is closed by `;`, as in a header or a `native` method.
+fn is_prototype(rest: &str) -> bool {
+    let rest = skip_generics(rest);
+    if !rest.starts_with('(') {
+        return false;
+    }
+    let mut depth = 0;
+    for (i, c) in rest.char_indices().take(4000) {
+        match c {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            '{' | '=' if depth == 0 => return false,
+            ';' if depth == 0 => return true,
+            '\n' if depth == 0 => {
+                let next = rest[i..].trim_start();
+                if !(next.starts_with([';', '{', '-', ':'])
+                    || words(next).next().is_some_and(|w| CONTINUES.contains(&w)))
+                {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Go lists constants, variables and types without repeating the keyword.
+fn in_go_block(lines: &[&str], at: usize) -> bool {
+    let word = |l: &str| ["const (", "var (", "type ("].iter().any(|k| l.starts_with(k));
+    lines[at].starts_with(['\t', ' '])
+        && lines[..at].iter().rev().find(|l| !l.is_empty() && !l.starts_with(['\t', ' '])).is_some_and(|l| word(l))
+}
+
 #[derive(Debug)]
 struct Def {
     path: PathBuf,
     line: usize,
     score: i32,
+    /// The definition sits in the owner that was asked for, or none was.
+    owned: bool,
 }
 
 fn scan(path: &Path, rel: &str, buf: &[u8], symbol: &str, owner: Option<&str>, out: &mut Vec<Def>) {
@@ -319,29 +475,51 @@ fn scan(path: &Path, rel: &str, buf: &[u8], symbol: &str, owner: Option<&str>, o
     if !text.contains(symbol) {
         return;
     }
-    let mut score = 0;
-    if let Some(o) = owner {
-        score += if find_word(text, o).is_some() { 2 } else { -4 };
-    }
-    if path
-        .file_stem()
-        .is_some_and(|s| s.to_string_lossy() == symbol || owner.is_some_and(|o| s.to_string_lossy() == o))
-    {
-        score += 2;
+    let fam = family(rel);
+    let masked = mask(text, rel);
+    let lines: Vec<&str> = masked.lines().collect();
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    let mut base = 0;
+    if stem == symbol {
+        base += 2;
     }
     if crate::search::is_test_path(rel) {
-        score -= 2;
+        base -= 2;
     }
-    for (n, line) in text.lines().enumerate() {
-        if line.len() > 2000 || !line.contains(symbol) {
+    if fam == Family::Text {
+        base -= 10;
+    }
+    for (n, line) in lines.iter().enumerate() {
+        if line.len() > 2000 {
             continue;
         }
-        if let Some(at) = find_word(line, symbol) {
-            let s = def_strength(line, at, at + symbol.len());
-            if s > 0 {
-                out.push(Def { path: path.to_path_buf(), line: n, score: score + 3 * i32::from(s) });
-            }
-        }
+        let best = find_words(line, symbol)
+            .map(|at| {
+                let end = at + symbol.len();
+                let mut s = def_strength(line, at, end, fam);
+                if s >= VALUE && is_prototype(&masked[line.as_ptr() as usize - masked.as_ptr() as usize + end..]) {
+                    s = PROTOTYPE;
+                }
+                if s == 0
+                    && fam == Family::Go
+                    && line[..at].trim().is_empty()
+                    && !line[end..].starts_with(['.', '(', ':'])
+                    && in_go_block(&lines, n)
+                {
+                    s = VALUE;
+                }
+                (s, at)
+            })
+            .max_by_key(|m| m.0);
+        let Some((strength @ 1.., at)) = best else { continue };
+        let owned = owner.is_none_or(|o| {
+            find_words(&line[..at], o).next().is_some()
+                || ancestors(&lines, n).any(|l| find_words(lines[l], o).next().is_some())
+        });
+        // A module or file can be the owner too, as in `config.load`.
+        let by_file = owner.is_some_and(|o| o == stem);
+        let score = base + 3 * i32::from(strength) + if owned { 20 } else { 0 } + if by_file { 10 } else { 0 };
+        out.push(Def { path: path.to_path_buf(), line: n, score, owned: owned || by_file });
     }
 }
 
@@ -362,11 +540,10 @@ pub fn definition(root: &Path, symbol: &str, deadline: Instant) -> Result<String
         }
     };
     let new = || (Vec::new(), Vec::new());
-    let mut defs: Vec<Def> = if let Some(ix) = Index::covering(root) {
-        if name.len() < 2 || name.starts_with(|c: char| c.is_ascii_digit()) || name.len() > crate::text::MAX_WORD {
+    let (parts, late) = if let Some(ix) = Index::covering(root) {
+        let Some((paths, total)) = ix.files_with_symbol(name, owner, 4000) else {
             return Err("the index does not hold names this short or long. Pass a narrower root.".into());
-        }
-        let (paths, total) = ix.files_with_symbol(name, 4000);
+        };
         if total > paths.len() {
             let _ = writeln!(
                 note,
@@ -375,33 +552,37 @@ pub fn definition(root: &Path, symbol: &str, deadline: Instant) -> Result<String
             );
         }
         note.push_str(&ix.age_note());
-        let (parts, late) = crate::search::each_path(&paths, deadline, new, visit);
-        if late {
-            note.push_str("note: stopped at the time limit. Pass a narrower root.\n");
-        }
-        parts.into_iter().flat_map(|p| p.1).collect()
+        crate::search::each_path(&paths, deadline, new, visit)
     } else {
-        let (parts, late) = files::walk(root, files::threads(), Some(deadline), new, visit);
-        if late {
-            note.push_str("note: stopped at the time limit. Pass a narrower root.\n");
-        }
-        parts.into_iter().flat_map(|p| p.1).collect()
+        files::walk(root, files::threads(), Some(deadline), new, visit)
     };
+    if late {
+        note.push_str("note: stopped at the time limit. Pass a narrower root.\n");
+    }
+    let mut defs: Vec<Def> = parts.into_iter().flat_map(|p| p.1).collect();
     defs.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.path.cmp(&b.path)).then(a.line.cmp(&b.line)));
     let Some(best) = defs.first() else {
         return Ok(format!("{note}no definition of {name} found"));
     };
+    if let Some(o) = owner
+        && !best.owned
+    {
+        let _ = writeln!(note, "note: no {name} inside {o}, showing another one");
+    }
     let rel = |p: &Path| p.strip_prefix(root).unwrap_or(p).to_string_lossy().into_owned();
     let mut buf = Vec::new();
+    let changed = || format!("{} changed while it was being read, try again", rel(&best.path));
     if !read_text(&best.path, &mut buf) {
-        return Err(format!("{} changed while it was being read, try again", rel(&best.path)));
+        return Err(changed());
     }
     let text = String::from_utf8_lossy(&buf);
+    let masked = mask(&text, &rel(&best.path));
     let lines: Vec<&str> = text.lines().collect();
-    if best.line >= lines.len() {
-        return Err(format!("{} changed while it was being read, try again", rel(&best.path)));
+    let code: Vec<&str> = masked.lines().collect();
+    if best.line >= code.len() || code.len() != lines.len() {
+        return Err(changed());
     }
-    let end = body_end(&lines, best.line);
+    let end = body_end(&code, best.line, family(&rel(&best.path)));
     let mut out = format!("{note}{}:{}-{}\n", rel(&best.path), best.line + 1, end + 1);
     for (shown, line) in lines[best.line..=end].iter().enumerate() {
         if shown == MAX_BODY_LINES || out.len() > MAX_BODY_BYTES {
@@ -411,13 +592,15 @@ pub fn definition(root: &Path, symbol: &str, deadline: Instant) -> Result<String
         out.push_str(clip(line, MAX_LINE));
         out.push('\n');
     }
-    if defs.len() > 1 {
+    // Prototypes and mentions in documents are noise once the real definition is shown.
+    let others: Vec<&Def> = defs.iter().skip(1).filter(|d| d.score >= best.score - 9).collect();
+    if !others.is_empty() {
         out.push_str("also:");
-        for d in defs.iter().skip(1).take(6) {
+        for d in others.iter().take(6) {
             let _ = write!(out, " {}:{}", rel(&d.path), d.line + 1);
         }
-        if defs.len() > 7 {
-            let _ = write!(out, " and {} more", defs.len() - 7);
+        if others.len() > 6 {
+            let _ = write!(out, " and {} more", others.len() - 6);
         }
     }
     Ok(out.trim_end().to_string())
@@ -439,62 +622,112 @@ pub fn clip(s: &str, max: usize) -> &str {
 mod tests {
     use super::*;
 
-    fn strength(line: &str, name: &str) -> u8 {
-        let at = find_word(line, name).unwrap();
-        def_strength(line, at, at + name.len())
+    fn strength(path: &str, line: &str, name: &str) -> u8 {
+        let m = mask(line, path);
+        find_words(&m, name).map(|at| def_strength(&m, at, at + name.len(), family(path))).max().unwrap_or(0)
     }
 
     #[test]
     fn recognises_definitions() {
-        for (line, name) in [
-            ("pub(crate) async fn run<T>(x: T) {", "run"),
-            ("func (s *Server) Serve(l net.Listener) error {", "Serve"),
-            ("    override suspend fun <T> String.load(id: T) = 1", "load"),
-            ("data class Song(val id: String)", "Song"),
-            ("export default function App() {", "App"),
-            ("    def parse(self, x):", "parse"),
-            ("#define MAX_LEN 10", "MAX_LEN"),
-            ("static int foo_bar(struct x *p)", "foo_bar"),
-            ("void Foo::bar(int x) {", "bar"),
-            ("    public List<String> names() {", "names"),
-            ("const useThing = () => {", "useThing"),
-            ("    private val cache: Map<String, Int> = mapOf()", "cache"),
-            ("macro_rules! bail {", "bail"),
-            ("struct foo *bar(int x)", "bar"),
-            ("enum class Mode : int {", "Mode"),
-            ("type Server struct {", "Server"),
+        for (path, line, name) in [
+            ("a.rs", "pub(crate) async fn run<T>(x: T) {", "run"),
+            ("a.rs", "macro_rules! bail {", "bail"),
+            ("a.rs", "#[cfg(feature = \"same\")] pub fn same() {", "same"),
+            ("a.rs", "pub struct Player;", "Player"),
+            ("a.go", "func (s *Server) Serve(l net.Listener) error {", "Serve"),
+            ("a.go", "type Server struct {", "Server"),
+            ("a.go", "var client http.Client", "client"),
+            ("a.kt", "    override suspend fun <T> String.load(id: T) = 1", "load"),
+            ("a.kt", "fun <T, D : Comparable<D>> List<T>.sorted(", "sorted"),
+            ("a.kt", "data class Song(val id: String)", "Song"),
+            ("a.kt", "    private val cache: Map<String, Int> = mapOf()", "cache"),
+            ("a.kt", "val Context.store by lazy {", "store"),
+            ("a.ts", "export default function App() {", "App"),
+            ("a.ts", "const useThing = () => {", "useThing"),
+            ("a.ts", "  async load<T>(id: string): Promise<T> {", "load"),
+            ("a.ts", "  render() {", "render"),
+            ("a.py", "    def parse(self, x):", "parse"),
+            ("a.py", "class A(Base):", "A"),
+            ("a.c", "#define MAX_LEN 10", "MAX_LEN"),
+            ("a.c", "static int foo_bar(struct x *p)", "foo_bar"),
+            ("a.c", "struct foo *bar(int x)", "bar"),
+            ("a.c", "typedef void (*init_t)(void);", "init_t"),
+            ("a.cc", "void Foo::bar(int x) {", "bar"),
+            ("a.cc", "Widget::Widget(int x) {", "Widget"),
+            ("a.cc", "enum class Mode : int {", "Mode"),
+            ("A.java", "    public List<String> names() {", "names"),
+            ("A.java", "    public static final String TAG = \"x\";", "TAG"),
+            ("A.java", "public class A extends B {", "A"),
+            ("a.sh", "deploy() {", "deploy"),
         ] {
-            assert!(strength(line, name) >= 3, "{line}");
+            assert!(strength(path, line, name) >= VALUE, "{line}");
         }
     }
 
     #[test]
     fn rejects_uses() {
-        for (line, name) in [
-            ("    return parse(x);", "parse"),
-            ("    let y = parse(x);", "parse"),
-            ("// fn parse()", "parse"),
-            ("    parse(x);", "parse"),
-            ("use foo::parse;", "parse"),
-            ("import type { Song } from './song'", "Song"),
-            ("    if (parse(x)) {", "parse"),
-            ("fn other(x: Song) {", "Song"),
-            ("class A : Song() {", "Song"),
-            ("struct foo *bar(int x)", "foo"),
-            ("    struct foo x;", "foo"),
+        for (path, line, name) in [
+            ("a.rs", "    return parse(x);", "parse"),
+            ("a.rs", "    let y = parse(x);", "parse"),
+            ("a.rs", "// fn parse()", "parse"),
+            ("a.rs", "    parse(x);", "parse"),
+            ("a.rs", "use foo::parse;", "parse"),
+            ("a.rs", "    e.write(\"pub fn parse() {\");", "parse"),
+            ("a.rs", "fn other(x: Song) {", "Song"),
+            ("a.ts", "import type { Song } from './song'", "Song"),
+            ("a.ts", "    if (parse(x)) {", "parse"),
+            ("a.go", "package main", "main"),
+            ("a.kt", "class A : Song() {", "Song"),
+            ("a.kt", "        LaunchedEffect(mode) {", "LaunchedEffect"),
+            ("a.kt", "    val src: Rect = Rect.make(1)", "Rect"),
+            ("a.kt", "fun String?.isUrl(): Boolean = true", "String"),
+            ("a.kt", "fun List<Song>.titles() = map { it.title }", "List"),
+            ("A.java", "public class A implements Parcelable {", "Parcelable"),
+            ("A.java", "class A extends Base {", "Base"),
+            ("A.java", "    private final Context context;", "Context"),
+            ("A.java", "    public static final String TAG = \"x\";", "String"),
+            ("a.c", "struct foo *bar(int x)", "foo"),
+            ("a.c", "    struct foo x;", "foo"),
+            ("a.py", "x = 1  # def parse(", "parse"),
         ] {
-            assert_eq!(strength(line, name), 0, "{line}");
+            assert_eq!(strength(path, line, name), 0, "{line}");
         }
     }
 
     #[test]
     fn finds_body_end() {
-        let end = |s: &str| body_end(&s.lines().collect::<Vec<_>>(), 0);
-        assert_eq!(end("fn a() {\n  let x = '{';\n  \"}\";\n}\nfn b() {}"), 3);
-        assert_eq!(end("def a():\n    x = 1\n\n    return x\n\ndef b():"), 3);
-        assert_eq!(end("int a(int x,\n      int y)\n{\n  return 1;\n}\nint b;"), 4);
-        assert_eq!(end("val a = 1\nval b = 2"), 0);
-        assert_eq!(end("struct A;\nstruct B {}"), 0);
-        assert_eq!(end("fn f<'a>(x: &'a str) {\n  y\n}\nz"), 2);
+        for (path, text, want) in [
+            ("a.rs", "fn a() {\n  let x = '{';\n  \"}\";\n}\nfn b() {}", 3),
+            ("a.rs", "fn f<'a>(x: &'a str) {\n  y\n}\nz", 2),
+            ("a.rs", "struct A;\nstruct B {}", 0),
+            ("a.rs", "pub fn f(\n    x: i32,\n)\n-> i32\n{\n  1\n}\nx", 6),
+            ("a.py", "def a():\n    x = 1\n\n    return x\n\ndef b():", 3),
+            ("a.py", "def a(x={}, y='}'):\n    s = \"\"\"\ncol0\n\"\"\"\n    return s\nb = 1", 4),
+            ("a.py", "def a(\n    x,\n):\n    return x\nb = 1", 3),
+            ("a.rb", "def a\n  1\nend\ndef b", 2),
+            ("a.c", "int a(int x,\n      int y)\n{\n  return 1; /* } */\n}\nint b;", 4),
+            ("a.kt", "val a = 1\nval b = 2", 0),
+            (
+                "a.kt",
+                "fun a(k: String) =\n    b\n        .find {\n            it\n        }.takeIf { it > 0 }\n        ?.let { c }\n\nfun d() {}",
+                5,
+            ),
+            ("a.kt", "fun a() = if (x) {\n  1\n} else {\n  2\n}\nval b = 1", 4),
+            ("a.tsx", "export function A({ x }: { x: T[] }) {\n  return 1\n}\nfoo", 2),
+            ("a.ts", "const f = (x: { a: 1 }): { b: 2 } => {\n  return 'a } b'\n}\nfoo", 2),
+            ("a.go", "func f(d <-chan struct{}) interface{} {\n\treturn 1\n}\nx", 2),
+            ("a.java", "public class A\n    extends B {\n  int x;\n}\nx", 3),
+        ] {
+            let m = mask(text, path);
+            assert_eq!(body_end(&m.lines().collect::<Vec<_>>(), 0, family(path)), want, "{text}");
+        }
+    }
+
+    #[test]
+    fn labels_the_open_block() {
+        let text = "class A {\n  fun closed() = 1\n\n  val x by lazy {\n    use(y)\n  }\n  fun open(\n    a: Int,\n  ) {\n    use(z)\n  }\n}";
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(enclosing(&lines, 4, Family::Kotlin), Some(0));
+        assert_eq!(enclosing(&lines, 9, Family::Kotlin), Some(6));
     }
 }

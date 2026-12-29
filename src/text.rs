@@ -9,6 +9,7 @@ const STOP: &[&str] = &[
 
 /// Terms past this count add noise and scan time, not precision.
 pub const MAX_TERMS: usize = 32;
+/// Longer words and word parts are hashes and encoded data.
 pub const MAX_WORD: usize = 80;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -82,10 +83,6 @@ pub fn each_term(b: &[u8], buf: &mut String, mut f: impl FnMut(&str, bool)) {
         while i < b.len() && is_word(b[i]) {
             i += 1;
         }
-        // Long unbroken words are hashes and encoded data.
-        if i - start > MAX_WORD {
-            continue;
-        }
         let word = &b[start..i];
         let mut parts = 0;
         let mut j = 0;
@@ -96,13 +93,13 @@ pub fn each_term(b: &[u8], buf: &mut String, mut f: impl FnMut(&str, bool)) {
             }
             let end = part_end(word, j);
             parts += 1;
-            if end - j >= 2 && !word[j].is_ascii_digit() {
+            if (2..=MAX_WORD).contains(&(end - j)) && !word[j].is_ascii_digit() {
                 lower(&word[j..end], buf);
                 f(stem(buf), false);
             }
             j = end;
         }
-        if parts > 1 {
+        if parts > 1 && word.len() <= MAX_WORD {
             lower(word, buf);
             f(buf, true);
         }

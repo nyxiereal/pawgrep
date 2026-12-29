@@ -2,6 +2,7 @@
 use crate::defs::{clip, defined_name, enclosing};
 use crate::files::{self, read_text};
 use crate::index::Index;
+use crate::mask::{family, mask};
 use crate::text::{MAX_TERMS, MAX_WORD, Term, each_term, is_word, part_end, part_starts, query_terms, stem};
 use aho_corasick::{AhoCorasick, AhoCorasickKind, MatchKind};
 use std::fmt::Write;
@@ -79,6 +80,7 @@ pub fn path_weight(rel: &str, wants_tests: bool) -> f32 {
         w *= 0.5;
     }
     match name.rsplit_once('.').map(|x| x.1) {
+        Some("md" | "mdx" | "rst" | "adoc") => w * 0.9,
         Some(
             "json" | "jsonl" | "csv" | "tsv" | "xml" | "po" | "pot" | "xlf" | "lsdump" | "txt" | "log" | "patch"
             | "diff" | "html" | "css",
@@ -173,7 +175,7 @@ pub fn search(root: &Path, query: &str, limit: usize, deadline: Instant) -> Resu
         let (paths, df, total) = ix.candidates(&m.terms, INDEXED_READS);
         note.push_str(&ix.age_note());
         let (parts, late) = each_path(&paths, deadline, new, visit);
-        (parts, late, Some((df, total)))
+        (parts, late, Some((df, total, ix.mean_len())))
     } else {
         let (parts, late) = files::walk(root, files::threads(), Some(deadline), new, visit);
         (parts, late, None)
@@ -188,14 +190,14 @@ pub fn search(root: &Path, query: &str, limit: usize, deadline: Instant) -> Resu
         );
     }
 
-    let (df, total) = stats.unwrap_or_else(|| {
+    let (df, total, mean) = stats.unwrap_or_else(|| {
         let mut df = vec![0usize; n];
         for h in &hits {
             for (d, &c) in df.iter_mut().zip(&h.tf) {
                 *d += usize::from(c > 0);
             }
         }
-        (df, scanned)
+        (df, scanned, bytes / scanned.max(1))
     });
     let idf: Vec<f32> = df
         .iter()
@@ -205,7 +207,7 @@ pub fn search(root: &Path, query: &str, limit: usize, deadline: Instant) -> Resu
         })
         .collect();
     let all_idf: f32 = idf.iter().sum::<f32>().max(f32::MIN_POSITIVE);
-    let mean = (bytes / scanned.max(1)).max(1) as f32;
+    let mean = mean.max(1) as f32;
     let wants_tests = m.terms.iter().any(|t| matches!(t.text.as_str(), "test" | "spec" | "fixture"));
 
     let mut ranked: Vec<(f32, &Hit)> = hits
@@ -213,18 +215,15 @@ pub fn search(root: &Path, query: &str, limit: usize, deadline: Instant) -> Resu
         .map(|h| {
             let norm = 1.2 * (0.4 + 0.6 * h.len as f32 / mean);
             let (mut score, mut covered) = (0.0, 0.0);
-            let mut in_path = [false; MAX_TERMS];
+            let mut in_path = [0.0f32; MAX_TERMS];
             let name_at = h.rel.rfind('/').map_or(0, |i| i + 1);
             m.each(h.rel.as_bytes(), |at, t| {
-                if !in_path[t] {
-                    in_path[t] = true;
-                    score += idf[t] * if at >= name_at { 1.6 } else { 0.8 };
-                }
+                in_path[t] = in_path[t].max(if at >= name_at { 1.6 } else { 0.8 });
             });
             for t in 0..n {
                 let c = f32::from(h.tf[t]);
-                score += idf[t] * c * 2.2 / (c + norm);
-                if c > 0.0 || in_path[t] {
+                score += idf[t] * (in_path[t] + c * 2.2 / (c + norm));
+                if c > 0.0 || in_path[t] > 0.0 {
                     covered += idf[t];
                 }
             }
@@ -241,7 +240,7 @@ pub fn search(root: &Path, query: &str, limit: usize, deadline: Instant) -> Resu
         if !read_text(&h.path, &mut buf) {
             continue;
         }
-        let mut p = passage(&m, &idf, &String::from_utf8_lossy(&buf));
+        let mut p = passage(&m, &idf, &String::from_utf8_lossy(&buf), &h.rel);
         p.score = score / top + 0.5 * p.score / all_idf * path_weight(&h.rel, wants_tests);
         p.rel.clone_from(&h.rel);
         places.push(p);
@@ -251,25 +250,50 @@ pub fn search(root: &Path, query: &str, limit: usize, deadline: Instant) -> Resu
     Ok(Found { places, note })
 }
 
-/// Imports repeat the names used below them and say nothing about where the work happens.
-fn is_import(line: &str) -> bool {
-    let l = line.trim_start();
-    ["import ", "from ", "use ", "pub use ", "using ", "package ", "#include"].iter().any(|k| l.starts_with(k))
+/// Marks import lines, including lists that span lines. Imports repeat names and say nothing about where work happens.
+fn import_lines(code: &[&str]) -> Vec<bool> {
+    let mut open = false;
+    code.iter()
+        .map(|line| {
+            let l = line.trim();
+            if open {
+                open = !(l.starts_with([')', '}']) || l.ends_with("};") || l.ends_with(");"));
+                return true;
+            }
+            let import = ["import ", "from ", "use ", "pub use ", "using ", "package ", "#include"]
+                .iter()
+                .any(|k| l.starts_with(k));
+            open = import && l.ends_with(['(', '{', ',']);
+            import
+        })
+        .collect()
 }
 
 /// The window of lines that covers the most query weight.
-fn passage(m: &Matcher, idf: &[f32], text: &str) -> Place {
+fn passage(m: &Matcher, idf: &[f32], text: &str, rel: &str) -> Place {
     let lines: Vec<&str> = text.lines().collect();
+    let (fam, masked) = (family(rel), mask(text, rel));
+    let code: Vec<&str> = masked.lines().collect();
+    let imports = import_lines(&code);
     let mut starts = Vec::with_capacity(lines.len());
     let base = text.as_ptr() as usize;
     starts.extend(lines.iter().map(|l| l.as_ptr() as usize - base));
-    let mut hits: Vec<(usize, usize)> = Vec::new();
+    // Each term counts once per line. Import lines only count when nothing else matches.
+    let (mut hits, mut imported) = (Vec::<(usize, usize)>::new(), Vec::new());
+    let (mut at_line, mut seen) = (usize::MAX, 0u32);
     m.each(text.as_bytes(), |at, t| {
         let line = starts.partition_point(|&s| s <= at).saturating_sub(1);
-        if !is_import(lines[line]) && hits.last() != Some(&(line, t)) {
-            hits.push((line, t));
+        if line != at_line {
+            (at_line, seen) = (line, 0);
+        }
+        if seen & (1 << t) == 0 {
+            seen |= 1 << t;
+            if imports[line] { imported.push((line, t)) } else { hits.push((line, t)) }
         }
     });
+    if hits.is_empty() {
+        hits = imported;
+    }
     // Hits arrive in line order, so each line is checked for a definition once.
     let (mut checked, mut in_name) = (usize::MAX, [false; MAX_TERMS]);
     let names: Vec<bool> = hits
@@ -277,8 +301,8 @@ fn passage(m: &Matcher, idf: &[f32], text: &str) -> Place {
         .map(|&(l, t)| {
             if checked != l {
                 (checked, in_name) = (l, [false; MAX_TERMS]);
-                if let Some((s, e)) = defined_name(lines[l]) {
-                    m.each(&lines[l].as_bytes()[s..e], |_, x| in_name[x] = true);
+                if let Some((s, e)) = defined_name(code[l], fam) {
+                    m.each(&code[l].as_bytes()[s..e], |_, x| in_name[x] = true);
                 }
             }
             in_name[t]
@@ -335,9 +359,9 @@ fn passage(m: &Matcher, idf: &[f32], text: &str) -> Place {
         weights.push((w, line));
     }
     weights.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+    let label = enclosing(&code, weights[0].1, fam);
     weights.truncate(2);
     weights.sort_by_key(|w| w.1);
-    let label = enclosing(&lines, first);
     let shown = weights
         .iter()
         .filter(|w| Some(w.1) != label)

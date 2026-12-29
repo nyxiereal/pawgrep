@@ -215,3 +215,75 @@ fn refresh_keeps_the_best_file_first() {
     assert!(e.ok(&[&long]).starts_with("z.rs:4-4"));
     assert!(e.run(&["def", "X"]).1.contains("narrower root"));
 }
+
+/// What an indexed search returns must match a live scan of the same tree, before and after a refresh.
+#[test]
+fn index_agrees_with_a_live_scan() {
+    let e = Env::new();
+    for i in 0..20_000 {
+        e.write(&format!("scope/gen/{}/w{i}.txt", i / 500), "filler words here\n");
+    }
+    e.write(
+        "scope/scope.rs",
+        "fn unrelated() { long_enough_to_rank_below_the_filler_files_when_every_path_matches(); }\n",
+    );
+    e.write("scope/aa.rs", "// ocean\n");
+    e.write("scope/bb.rs", "// tiger\n");
+    e.write("scope/zz.rs", "fn bar() {}\nfn foowriter() {}\nfn _x() {}\n");
+    e.write("scope/long.rs", &format!("let {}Needle = 1;\n", "w".repeat(76)));
+    for i in 0..1_600 {
+        e.write(&format!("scope/car/car_{i}.rs"), "fn other() {}\n");
+        e.write(&format!("scope/empty/quartz_{i}.rs"), "");
+    }
+    e.write("scope/quartz.rs", "fn real() {}\n");
+    let queries: [&[&str]; 8] = [
+        &["bar"],
+        &["def", "bar"],
+        &["FooWriter"],
+        &["needle"],
+        &["quartz"],
+        &["-C", "scope", "scope"],
+        &["ocean", "tiger"],
+        &["-n", "3", "filler"],
+    ];
+    let live: Vec<_> = queries.iter().map(|q| e.ok(q)).collect();
+    assert!(live[..7].iter().all(|l| !l.contains("no ")), "{live:?}");
+    let compare = |when: &str| {
+        for (q, want) in queries.iter().zip(&live) {
+            assert_eq!(&e.ok(q), want, "{when}: {q:?}");
+        }
+    };
+    e.ok(&["index"]);
+    compare("built");
+    for f in ["scope/aa.rs", "scope/gen/0/w0.txt", "scope/zz.rs"] {
+        let text = fs::read_to_string(e.root().join(f)).unwrap();
+        e.write(f, &text);
+    }
+    assert!(e.ok(&["index"]).starts_with("refreshed"));
+    compare("refreshed");
+    assert!(e.run(&["def", "_x"]).1.contains("narrower root"));
+
+    // Same size and modification time, different text.
+    let p = e.root().join("scope/aa.rs");
+    let before = fs::metadata(&p).unwrap().modified().unwrap();
+    fs::write(&p, "// koala\n").unwrap();
+    fs::File::options().write(true).open(&p).unwrap().set_modified(before).unwrap();
+    e.ok(&["index"]);
+    assert!(e.ok(&["koala"]).starts_with("scope/aa.rs:1-1"));
+}
+
+#[test]
+fn owner_picks_the_right_method() {
+    let e = Env::new();
+    e.write("src/own.rs", "impl Drop for Open {\n    fn drop(&mut self) {\n        one()\n    }\n}\n\nimpl Drop for Slot<'_> {\n    fn drop(&mut self) {\n        two()\n    }\n}\n");
+    assert!(e.ok(&["def", "Slot.drop"]).starts_with("src/own.rs:8-10\n"));
+    assert!(e.ok(&["def", "Open::drop"]).starts_with("src/own.rs:2-4\n"));
+    assert!(e.ok(&["def", "Nobody.drop"]).starts_with("note: no drop inside Nobody"));
+}
+
+#[test]
+fn import_only_matches_point_at_the_import() {
+    let e = Env::new();
+    e.write("src/imp.rs", &format!("{}use foo::bar::kettle;\n", "\n".repeat(50)));
+    assert!(e.ok(&["kettle"]).starts_with("src/imp.rs:51-51"));
+}

@@ -183,8 +183,7 @@ pub fn read_text(path: &Path, buf: &mut Vec<u8>) -> bool {
     if f.take(MAX_FILE).read_to_end(buf).is_err() || buf.contains(&0) {
         return false;
     }
-    let lines = buf.iter().filter(|&&b| b == b'\n').count() + 1;
-    buf.len() < 20_000 || buf.len() / lines < 400
+    buf.len() < 20_000 || buf.len() / (memchr::memchr_iter(b'\n', buf).count() + 1) < 400
 }
 
 /// Resolve the directory to search, refusing ones that would crawl a whole disk.

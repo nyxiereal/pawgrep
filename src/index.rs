@@ -5,7 +5,7 @@
 //! once. A refresh writes one small delta file against the untouched base.
 use crate::files::{self, read_text};
 use crate::search::{path_terms, path_weight};
-use crate::text::{Term, each_term};
+use crate::text::{Term, each_term, stem};
 use memmap2::Mmap;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
@@ -18,8 +18,9 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-const MAGIC: u64 = u64::from_le_bytes(*b"PAWGREP1");
-const HEADER: usize = 12 * 8;
+const MAGIC: u64 = u64::from_le_bytes(*b"PAWGREP2");
+const SLOTS: usize = 14;
+const HEADER: usize = SLOTS * 8;
 const ID_BITS: u32 = 24;
 const BLOCK: u64 = 64;
 /// Below this many files a live scan is fast enough and always current.
@@ -28,8 +29,9 @@ const LIVE_MAX_FILES: u32 = 20_000;
 const RUN_POSTINGS: usize = 2 << 20;
 
 fn hash(namespace: u8, term: &str) -> u64 {
-    let mut h = 0xcbf2_9ce4_8422_2325u64 ^ u64::from(namespace);
-    for &b in term.as_bytes() {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    // The namespace is hashed like a letter of its own, so it cannot cancel out against the first real one.
+    for b in std::iter::once(namespace).chain(term.bytes()) {
         h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
     }
     h ^= h >> 32;
@@ -65,13 +67,13 @@ fn take(b: &mut &[u8]) -> Option<u64> {
 }
 
 struct Meta {
-    mtime: u64,
+    ctime: u64,
     size: u32,
 }
 
 struct Segment {
     map: Mmap,
-    h: [u64; 12],
+    h: [u64; SLOTS],
 }
 
 // Header slots.
@@ -87,13 +89,16 @@ const TOMBS: usize = 9;
 const END: usize = 10;
 /// Identity of a base, or of the base a delta belongs to.
 const BASE: usize = 11;
+/// Searchable files and their total size, for the mean length that ranking needs.
+const TEXT_FILES: usize = 12;
+const TEXT_BYTES: usize = 13;
 
 impl Segment {
     fn open(path: &Path, root: &Path) -> Option<Self> {
         let f = File::open(path).ok()?;
         // SAFETY: segments are written to a temporary file, renamed into place and never modified afterwards.
         let map = unsafe { Mmap::map(&f) }.ok()?;
-        let mut h = [0u64; 12];
+        let mut h = [0u64; SLOTS];
         for (i, v) in h.iter_mut().enumerate() {
             *v = u64::from_le_bytes(map.get(i * 8..i * 8 + 8)?.try_into().ok()?);
         }
@@ -128,8 +133,8 @@ impl Segment {
 
     fn meta(&self, id: u32) -> Meta {
         let at = id as usize * 3;
-        let mtime = u64::from(self.u32_at(METAS, at)) | u64::from(self.u32_at(METAS, at + 1)) << 32;
-        Meta { mtime, size: self.u32_at(METAS, at + 2) }
+        let ctime = u64::from(self.u32_at(METAS, at)) | u64::from(self.u32_at(METAS, at + 1)) << 32;
+        Meta { ctime, size: self.u32_at(METAS, at + 2) }
     }
 
     /// Ids of files under `prefix`. Ids follow path order, so a directory is one contiguous range.
@@ -206,8 +211,9 @@ fn list(root: &Path) -> io::Result<Listed> {
         |l, p| {
             let (Ok(rel), Ok(m)) = (p.strip_prefix(root), p.symlink_metadata()) else { return };
             let rel = rel.as_os_str().as_encoded_bytes();
-            let mtime = (m.mtime() as u64).wrapping_mul(1_000_000_000).wrapping_add(m.mtime_nsec() as u64);
-            l.files.push((l.arena.len() as u32, rel.len() as u32, mtime, m.size().min(u64::from(u32::MAX)) as u32));
+            // The change time also moves when a tool restores an old modification time.
+            let ctime = (m.ctime() as u64).wrapping_mul(1_000_000_000).wrapping_add(m.ctime_nsec() as u64);
+            l.files.push((l.arena.len() as u32, rel.len() as u32, ctime, m.size().min(u64::from(u32::MAX)) as u32));
             l.arena.extend_from_slice(rel);
         },
     );
@@ -300,6 +306,7 @@ fn spill(
 /// Write a segment holding `files`, and return the bytes written, temporary runs included.
 fn write_segment(root: &Path, dir: &Path, name: &str, l: &Listed, tombs: &[u32], base: u64) -> io::Result<u64> {
     let (next, serial, written) = (AtomicU32::new(0), AtomicU64::new(0), AtomicU64::new(0));
+    let (text_files, text_bytes) = (AtomicU64::new(0), AtomicU64::new(0));
     let runs = Mutex::new(Vec::new());
     let work = || -> io::Result<()> {
         let mut post: Vec<u64> = Vec::with_capacity(RUN_POSTINGS.min(l.files.len() * 256 + 1024));
@@ -312,12 +319,15 @@ fn write_segment(root: &Path, dir: &Path, name: &str, l: &Listed, tombs: &[u32],
             for id in from..(from + 64).min(l.files.len()) {
                 let rel = slice(&l.arena, &l.files[id]);
                 terms.clear();
-                path_terms(&String::from_utf8_lossy(rel), &mut scratch, |t| terms.push(hash(PATH, t)));
                 // SAFETY: these bytes came from `as_encoded_bytes` on this platform.
-                let rel = unsafe { std::ffi::OsStr::from_encoded_bytes_unchecked(rel) };
-                if read_text(&root.join(rel), &mut buf) {
-                    each_term(&buf, &mut scratch, |t, _| terms.push(hash(CONTENT, t)));
+                let name = unsafe { std::ffi::OsStr::from_encoded_bytes_unchecked(rel) };
+                if !read_text(&root.join(name), &mut buf) {
+                    continue;
                 }
+                text_files.fetch_add(1, Ordering::Relaxed);
+                text_bytes.fetch_add(buf.len() as u64, Ordering::Relaxed);
+                path_terms(&String::from_utf8_lossy(rel), &mut scratch, |t| terms.push(hash(PATH, t)));
+                each_term(&buf, &mut scratch, |t, _| terms.push(hash(CONTENT, t)));
                 terms.sort_unstable();
                 terms.dedup();
                 if post.len() + terms.len() > RUN_POSTINGS {
@@ -334,7 +344,7 @@ fn write_segment(root: &Path, dir: &Path, name: &str, l: &Listed, tombs: &[u32],
 
     let tmp = dir.join(format!("{name}.tmp"));
     let mut w = Counted { inner: BufWriter::with_capacity(1 << 20, File::create(&tmp)?), n: 0 };
-    let mut h = [0u64; 12];
+    let mut h = [0u64; SLOTS];
     w.write_all(&[0; HEADER])?;
     h[0] = MAGIC;
     h[CREATED] = now();
@@ -370,6 +380,8 @@ fn write_segment(root: &Path, dir: &Path, name: &str, l: &Listed, tombs: &[u32],
     }
     h[END] = w.n;
     h[BASE] = base;
+    h[TEXT_FILES] = text_files.into_inner();
+    h[TEXT_BYTES] = text_bytes.into_inner();
     let total = w.n;
     let mut f = w.inner.into_inner().map_err(|e| e.into_error())?;
     io::Seek::rewind(&mut f)?;
@@ -493,7 +505,7 @@ pub fn build(root: &Path, force: bool) -> io::Result<Report> {
             }
             if id < b.len() && b.path(id) == path {
                 let m = b.meta(id);
-                if (m.mtime, m.size) != (f.2, f.3) {
+                if (m.ctime, m.size) != (f.2, f.3) {
                     tombs.push(id);
                     fresh.push(*f);
                 }
@@ -547,12 +559,9 @@ impl Index {
             if !prefix.is_empty() {
                 prefix.push(b'/');
             }
-            let (a, b) = base.range(&prefix);
-            if b - a < LIVE_MAX_FILES {
-                return None;
-            }
             let delta = Segment::open(&dir.join("delta.idx"), top).filter(|d| d.h[BASE] == base.h[BASE]);
-            return Some(Self { base, delta, root: top.to_path_buf(), prefix });
+            let ix = Self { base, delta, root: top.to_path_buf(), prefix };
+            return (ix.count() >= LIVE_MAX_FILES as usize).then_some(ix);
         }
         None
     }
@@ -564,6 +573,24 @@ impl Index {
             h if h < 48 => format!("note: index is {h}h old, newer files are missing\n"),
             h => format!("note: index is {} days old, newer files are missing. Run `pawgrep index`.\n", h / 24),
         }
+    }
+
+    /// Files in scope, without the ones a refresh replaced or removed.
+    fn count(&self) -> usize {
+        let within =
+            |ids: &[u32], (a, b): (u32, u32)| ids.partition_point(|&i| i < b) - ids.partition_point(|&i| i < a);
+        self.segments()
+            .iter()
+            .map(|(s, tombs)| {
+                let r = s.range(&self.prefix);
+                (r.1 - r.0) as usize - within(tombs, r)
+            })
+            .sum()
+    }
+
+    pub fn mean_len(&self) -> usize {
+        let sum = |slot: usize| self.base.h[slot] + self.delta.as_ref().map_or(0, |d| d.h[slot]);
+        (sum(TEXT_BYTES) / sum(TEXT_FILES).max(1)) as usize
     }
 
     fn segments(&self) -> Vec<(&Segment, Vec<u32>)> {
@@ -582,17 +609,43 @@ impl Index {
     pub fn candidates(&self, terms: &[Term], k: usize) -> (Vec<PathBuf>, Vec<usize>, usize) {
         let segments = self.segments();
         let ranges: Vec<_> = segments.iter().map(|(s, _)| s.range(&self.prefix)).collect();
-        let total: usize = ranges.iter().map(|r| (r.1 - r.0) as usize).sum();
-        let clip = |ids: Vec<u32>, (a, b): (u32, u32)| -> Vec<u32> {
-            ids[ids.partition_point(|&i| i < a)..ids.partition_point(|&i| i < b)].to_vec()
+        let total = self.count();
+        // Files a refresh replaced must not count, or the refresh alone would change the ranking.
+        let live = |ids: Vec<u32>, tombs: &[u32], (a, b): (u32, u32)| -> Vec<u32> {
+            let ids = &ids[ids.partition_point(|&i| i < a)..ids.partition_point(|&i| i < b)];
+            ids.iter().copied().filter(|i| tombs.binary_search(i).is_err()).collect()
         };
+        let mut above = Vec::new();
+        path_terms(&String::from_utf8_lossy(&self.prefix), &mut String::new(), |t| above.push(t.to_string()));
         let mut df = vec![0; terms.len()];
         let mut scores: Vec<Vec<f32>> = ranges.iter().map(|r| vec![0.0; (r.1 - r.0) as usize]).collect();
         for (t, term) in terms.iter().enumerate() {
             let lists: Vec<_> = segments
                 .iter()
                 .zip(&ranges)
-                .map(|((s, _), &r)| [CONTENT, PATH].map(|ns| clip(s.postings(hash(ns, &term.text)), r)))
+                .map(|((s, tombs), &r)| {
+                    let mut content = s.postings(hash(CONTENT, &term.text));
+                    if term.compound {
+                        // `FooWriter` also names a plain `foowriter`, which is indexed as one stemmed word.
+                        content.extend(s.postings(hash(CONTENT, stem(&term.text))));
+                        content.sort_unstable();
+                        content.dedup();
+                    }
+                    // Every file below the requested root shares its name, so only the rest of the path counts.
+                    let path = if above.contains(&term.text) {
+                        let mut buf = String::new();
+                        let names = |id: &u32| {
+                            let mut found = false;
+                            let rel = &s.path(*id)[self.prefix.len()..];
+                            path_terms(&String::from_utf8_lossy(rel), &mut buf, |t| found |= t == term.text);
+                            found
+                        };
+                        (r.0..r.1).filter(names).collect()
+                    } else {
+                        s.postings(hash(PATH, &term.text))
+                    };
+                    [live(content, tombs, r), live(path, tombs, r)]
+                })
                 .collect();
             df[t] = lists.iter().map(|l| l[0].len()).sum();
             // One weight per term across both segments, so a refresh cannot reorder unchanged files.
@@ -616,13 +669,16 @@ impl Index {
                 }
             }
         }
+        // Ties fall back to the path, so the cut does not depend on which segment holds a file.
+        let order = |a: &(f32, usize, u32), b: &(f32, usize, u32)| {
+            b.0.total_cmp(&a.0).then_with(|| segments[a.1].0.path(a.2).cmp(segments[b.1].0.path(b.2)))
+        };
         let keep = |v: &mut Vec<(f32, usize, u32)>, k: usize| {
             if v.len() > k {
-                v.select_nth_unstable_by(k, |a, b| b.0.total_cmp(&a.0));
+                v.select_nth_unstable_by(k, order);
                 v.truncate(k);
             }
         };
-        keep(&mut ranked, k * 10);
         for r in &mut ranked {
             r.0 *= path_weight(&String::from_utf8_lossy(segments[r.1].0.path(r.2)), false);
         }
@@ -630,28 +686,37 @@ impl Index {
         (ranked.iter().map(|&(_, n, id)| self.full(segments[n].0, id)).collect(), df, total)
     }
 
-    /// Up to `cap` files that use `name`, files named after it first, and how many use it in total.
-    pub fn files_with_symbol(&self, name: &str, cap: usize) -> (Vec<PathBuf>, usize) {
-        let mut term = String::new();
-        each_term(name.as_bytes(), &mut String::new(), |t, compound| {
-            if compound || term.is_empty() {
-                term = t.to_string();
-            }
-        });
-        let mut found: Vec<(bool, PathBuf)> = Vec::new();
+    /// Up to `cap` files that use `name`, files named after it or its owner first, and how many use it in total.
+    /// `None` when the index does not hold names like this one.
+    pub fn files_with_symbol(&self, name: &str, owner: Option<&str>, cap: usize) -> Option<(Vec<PathBuf>, usize)> {
+        let term_of = |name: &str| {
+            let mut term = String::new();
+            each_term(name.as_bytes(), &mut String::new(), |t, compound| {
+                if compound || term.is_empty() {
+                    term = t.to_string();
+                }
+            });
+            (!term.is_empty()).then(|| hash(CONTENT, &term))
+        };
+        let wanted = term_of(name)?;
+        let mut found: Vec<(u8, PathBuf)> = Vec::new();
         for (seg, tombs) in self.segments() {
             let (a, b) = seg.range(&self.prefix);
-            for id in seg.postings(hash(CONTENT, &term)) {
+            let with_owner = owner.and_then(term_of).map(|t| seg.postings(t)).unwrap_or_default();
+            for id in seg.postings(wanted) {
                 if id >= a && id < b && tombs.binary_search(&id).is_err() {
                     let path = self.full(seg, id);
-                    found.push((path.file_stem().is_none_or(|s| s.to_string_lossy() != name), path));
+                    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+                    let named = stem == name || owner.is_some_and(|o| stem == o);
+                    let rank = if named { 0 } else { 1 + u8::from(with_owner.binary_search(&id).is_err()) };
+                    found.push((rank, path));
                 }
             }
         }
         let total = found.len();
         found.sort_unstable();
         found.truncate(cap);
-        (found.into_iter().map(|f| f.1).collect(), total)
+        Some((found.into_iter().map(|f| f.1).collect(), total))
     }
 }
 
