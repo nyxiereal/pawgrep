@@ -371,6 +371,8 @@ pub fn body_end(lines: &[&str], start: usize, fam: Family) -> usize {
     if lines[start].trim_start().starts_with("#define") {
         return (start..lines.len()).find(|&i| !lines[i].trim_end().ends_with('\\')).unwrap_or(last);
     }
+    // Only a type can list more supertypes after a comma. Elsewhere it separates sibling items.
+    let is_type = words(lines[start]).any(|w| TYPE_KEYWORDS.contains(&w) || matches!(w, "interface" | "object"));
     let mut open: Vec<u8> = Vec::new();
     for n in start..lines.len().min(start + 5000) {
         let line = lines[n];
@@ -411,6 +413,7 @@ pub fn body_end(lines: &[&str], start: usize, fam: Family) -> usize {
             return if lines.get(end + 1).is_some_and(|l| l.trim() == "end") { end + 1 } else { end };
         }
         let hangs = line.trim_end().ends_with(['=', '&', '|', '+', '?', ':'])
+            || is_type && line.trim_end().ends_with(',')
             || line.trim_end().ends_with("->")
             || line.trim_end().ends_with("=>");
         if hangs || carries_on(next) || next.starts_with("->") || next.starts_with("&&") {
@@ -880,6 +883,8 @@ mod tests {
             ("a.rb", "def a\n  1\nend\ndef b", 2),
             ("a.c", "int a(int x,\n      int y)\n{\n  return 1; /* } */\n}\nint b;", 4),
             ("a.kt", "val a = 1\nval b = 2", 0),
+            ("a.kt", "class A(\n    val x: Int,\n) : B(),\n    C,\n    D {\n  x\n}\ny", 6),
+            ("a.java", "class A implements B,\n    C {\n  x;\n}\ny", 3),
             ("a.kt", "const val A = 1\nconst val B = 2\nconst val C = 3", 0),
             ("a.kt", "    val a: Int,\n    val b: Int,\n) {\n  x\n}", 0),
             ("a.go", "\tMax = 5\n)\nfunc a() {}", 0),
