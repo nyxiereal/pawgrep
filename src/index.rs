@@ -511,37 +511,40 @@ impl Run {
     }
 }
 
-fn spill(dir: &Path, buf: &mut Vec<u64>, base: usize, written: &AtomicU64, memory: bool) -> io::Result<Run> {
+fn spill(dir: &Path, buf: &mut Vec<u64>, base: usize, written: &AtomicU64, budget: &mut usize) -> io::Result<Run> {
     buf.sort_unstable();
     let mut enc = Vec::new();
     let mut bits = Bits::default();
     let mut last = 0;
-    let mut file = if memory {
-        None
-    } else {
-        let path = dir.join(format!("run-{base}.tmp"));
-        let f = File::options().create_new(true).read(true).write(true).open(&path)?;
-        fs::remove_file(path)?;
-        Some(f)
-    };
-    for &v in buf.iter() {
-        bits.push_run(v + 1 - last, &mut enc);
-        last = v + 1;
-        if enc.len() >= 65536
-            && let Some(f) = &mut file
+    let mut file = None;
+    let mut chunks = buf.chunks(8192);
+    while let Some(chunk) = chunks.next() {
+        for &v in chunk {
+            bits.push_run(v + 1 - last, &mut enc);
+            last = v + 1;
+        }
+        if chunks.len() == 0 {
+            bits.finish(&mut enc);
+        }
+        if file.is_none() && enc.len() > *budget {
+            let path = dir.join(format!("run-{base}.tmp"));
+            file = Some(File::options().create_new(true).read(true).write(true).open(&path)?);
+            fs::remove_file(path)?;
+        }
+        if let Some(f) = &mut file
+            && (enc.len() >= 65536 || chunks.len() == 0)
         {
             f.write_all(&enc)?;
             enc.clear();
         }
     }
-    bits.finish(&mut enc);
     let input: Box<dyn io::BufRead + Send> = if let Some(mut f) = file {
-        f.write_all(&enc)?;
         written.fetch_add(f.metadata()?.len(), Ordering::Relaxed);
         io::Seek::rewind(&mut f)?;
         Box::new(BufReader::new(f))
     } else {
-        Box::new(io::Cursor::new(enc))
+        *budget -= enc.len();
+        Box::new(io::Cursor::new(enc.into_boxed_slice()))
     };
     let remaining = buf.len();
     buf.clear();
@@ -595,7 +598,10 @@ fn write_segment(root: &Path, dir: &Path, name: &str, parts: Vec<Listed>, tombs:
     let (next, written) = (AtomicU32::new(0), AtomicU64::new(0));
     let weights: Vec<_> = (0..n).map(|_| AtomicU32::new(0)).collect();
     let turn = Mutex::new(());
+    let workers = files::threads().min(n.div_ceil(RUN_FILES));
     let work = || -> io::Result<Vec<Run>> {
+        // Leave room for the file table, eight 9 MiB posting buffers and a large source file.
+        let mut budget = (48usize << 20).saturating_sub(n * (size_of::<Meta>() + size_of::<AtomicU32>())) / workers;
         let mut runs = Vec::new();
         let mut paths = Vec::new();
         let mut post = Vec::with_capacity(RUN_POSTINGS.min(n * 256 + 1024));
@@ -647,7 +653,7 @@ fn write_segment(root: &Path, dir: &Path, name: &str, parts: Vec<Listed>, tombs:
                 terms.sort_unstable();
                 terms.dedup();
                 if post.len() + terms.len() > RUN_POSTINGS && !post.is_empty() {
-                    runs.push(spill(dir, &mut post, base, &written, false)?);
+                    runs.push(spill(dir, &mut post, base, &written, &mut budget)?);
                     base = id;
                 }
                 post.extend(terms.iter().map(|t| t << RUN_BITS | (id - base) as u64));
@@ -657,12 +663,12 @@ fn write_segment(root: &Path, dir: &Path, name: &str, parts: Vec<Listed>, tombs:
                 }
             }
             if !post.is_empty() {
-                runs.push(spill(dir, &mut post, base, &written, next.load(Ordering::Relaxed) as usize >= n)?);
+                runs.push(spill(dir, &mut post, base, &written, &mut budget)?);
             }
         }
     };
     let runs = std::thread::scope(|s| -> io::Result<Vec<Run>> {
-        let handles: Vec<_> = (0..files::threads().min(n.div_ceil(RUN_FILES))).map(|_| s.spawn(work)).collect();
+        let handles: Vec<_> = (0..workers).map(|_| s.spawn(work)).collect();
         let mut runs = Vec::new();
         for h in handles {
             runs.extend(h.join().map_err(|_| io::Error::other("a worker panicked"))??);
@@ -1202,14 +1208,17 @@ mod tests {
     fn gaps_cross_word_boundaries_and_round_trip_the_largest_run_key() {
         let dir = tempfile::tempdir().unwrap();
         let max = (1u64 << (40 + RUN_BITS)) - 1;
-        for memory in [true, false] {
+        for limit in [usize::MAX, 0, 16384] {
             for mut keys in [
                 vec![max],
                 (0..=52).map(|n| (1u64 << n) - 1).collect(),
                 (0..20000).map(|i| i * 19 + 3).chain([max]).collect(),
             ] {
                 let want = keys.clone();
-                let mut run = spill(dir.path(), &mut keys, 0, &AtomicU64::new(0), memory).unwrap();
+                let mut budget = limit;
+                let written = AtomicU64::new(0);
+                let mut run = spill(dir.path(), &mut keys, 0, &written, &mut budget).unwrap();
+                assert_eq!(written.into_inner() == 0, budget < limit);
                 for key in want {
                     let expected = (key >> RUN_BITS) << ID_BITS | (key & (RUN_FILES as u64 - 1));
                     assert_eq!(run.next().unwrap(), Some(expected));
