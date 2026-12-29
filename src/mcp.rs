@@ -12,7 +12,7 @@ pub fn tools() -> Value {
         {
             "name": "search",
             "description": "Find where something is implemented when you don't know its name. Returns ranked path:line ranges. Use words the code would contain. For exact strings use rg.",
-            "inputSchema": {"type": "object", "properties": {"query": {"type": "string"}, "root": root, "limit": {"type": "integer", "description": "Default 5, max 20"}}, "required": ["query"]},
+            "inputSchema": {"type": "object", "properties": {"query": {"type": "string"}, "root": root, "limit": {"type": "integer", "description": "Default 8, max 20"}}, "required": ["query"]},
             "annotations": read_only,
         },
         {

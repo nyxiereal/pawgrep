@@ -438,3 +438,23 @@ fn types_beat_their_destructors() {
     assert!(e.ok(&["def", "Widget"]).starts_with("widget.h:1-4"));
     assert!(e.ok(&["def", "UserProfile.displayName"]).starts_with("m.scala:3-5"));
 }
+
+#[test]
+fn many_definitions_are_listed_not_guessed() {
+    let e = Env::new();
+    for i in 0..5 {
+        e.write(
+            &format!("src/m{i}.rs"),
+            &format!("impl Server{i} {{\n    fn chat(&self) {{\n        body{i}();\n    }}\n}}\n"),
+        );
+    }
+    let out = e.ok(&["def", "chat"]);
+    assert!(out.starts_with("5 definitions of chat.") && !out.contains("body0"), "{out}");
+    assert!(out.contains("src/m3.rs:2 [impl Server3] fn chat(&self)"), "{out}");
+    assert!(e.ok(&["def", "Server3.chat"]).starts_with("src/m3.rs:2-4\n"));
+    fs::remove_file(e.root().join("src/m0.rs")).unwrap();
+    fs::remove_file(e.root().join("src/m1.rs")).unwrap();
+    fs::remove_file(e.root().join("src/m2.rs")).unwrap();
+    let out = e.ok(&["def", "chat"]);
+    assert!(out.contains("body3();") && out.contains("body4();"), "{out}");
+}

@@ -113,6 +113,9 @@ const MAX_USES_PER_LINE: usize = 20;
 const MAX_DEFS_PER_FILE: usize = 1000;
 const MAX_BODY_BYTES: usize = 5000;
 const MAX_LINE: usize = 240;
+/// Equally good definitions to print in full, and to list when there are more.
+const MAX_SHOWN: usize = 3;
+const MAX_LISTED: usize = 12;
 
 /// `definition` prefers the strongest line. These also mark what can label a search result.
 const PROTOTYPE: u8 = 1;
@@ -595,6 +598,15 @@ fn scan(path: &Path, rel: &str, buf: &[u8], symbol: &str, owner: Option<&str>, o
     if crate::search::is_test_path(rel) {
         base -= 2;
     }
+    // Samples and benchmarks copy the names of the code they show.
+    if rel.split('/').any(|p| {
+        matches!(
+            p,
+            "sample" | "samples" | "example" | "examples" | "demo" | "demos" | "bench" | "benches" | "benchmarks"
+        )
+    }) {
+        base -= 1;
+    }
     if fam == Family::Text {
         base -= 10;
     }
@@ -832,45 +844,34 @@ pub fn definition(root: &Path, symbol: &str, deadline: Instant) -> Result<String
         }
         return Ok(note);
     }
-    let mut buf = Vec::new();
-    let changed = || format!("{} changed while it was being read, try again", rel(&best.path));
-    if !read_text(&best.path, &mut buf) {
-        return Err(changed());
-    }
-    let text = String::from_utf8_lossy(&buf);
-    let path = rel(&best.path);
-    let masked = mask(&text, &path);
-    let lines: Vec<&str> = text.lines().collect();
-    let code: Vec<&str> = masked.lines().collect();
-    if best.line >= code.len() || code.len() != lines.len() {
-        return Err(changed());
-    }
-    let fam = family(&path);
-    let mut end = body_end(&code, best.line, fam);
-    if fam == Family::Indented {
-        // A body can end in a docstring, whose lines are blank in the masked copy.
-        let blank = (end + 1..code.len()).take_while(|&l| code[l].trim().is_empty());
-        let text = |l: &usize| !lines[*l].trim().is_empty() && !lines[*l].trim_start().starts_with('#');
-        end = blank.filter(text).last().unwrap_or(end);
-    }
-    let mut out = format!("{note}{path}:{}-{}\n", best.line + 1, end + 1);
-    let body = &lines[best.line..=end];
-    if (body.len() > MAX_BODY_LINES || body.iter().map(|l| l.len() + 1).sum::<usize>() > MAX_BODY_BYTES)
-        && type_header(code[best.line], name, fam)
-    {
-        outline(&mut out, body, &code[best.line..=end], best.line, fam);
-    } else {
-        for (shown, line) in body.iter().enumerate() {
-            if shown == MAX_BODY_LINES || out.len() > MAX_BODY_BYTES {
-                let _ = writeln!(out, "[{} more lines]", end + 1 - best.line - shown);
-                break;
+    // Several equally good definitions: guessing one would look like an answer, so show them all or list them.
+    let ties = defs.iter().take_while(|d| d.score == best.score).count();
+    let mut out = note;
+    if ties > MAX_SHOWN {
+        let _ = writeln!(out, "{ties} definitions of {name}. Ask for `Owner.{name}` or pass a narrower root:");
+        let mut sources: Vec<(&Path, Source)> = Vec::new();
+        for d in &defs[..ties.min(MAX_LISTED)] {
+            if sources.iter().all(|(p, _)| *p != d.path) {
+                let Some(s) = Source::read(&d.path, rel(&d.path)) else { continue };
+                sources.push((&d.path, s));
             }
-            out.push_str(clip(line, MAX_LINE));
-            out.push('\n');
+            let Some((_, s)) = sources.iter().find(|(p, _)| *p == d.path) else { continue };
+            s.list(&mut out, d.line);
         }
+        if ties > MAX_LISTED {
+            let _ = writeln!(out, "and {} more", ties - MAX_LISTED);
+        }
+        return Ok(out.trim_end().to_string());
+    }
+    for d in &defs[..ties] {
+        let path = rel(&d.path);
+        let Some(s) = Source::read(&d.path, path.clone()) else {
+            return Err(format!("{path} changed while it was being read, try again"));
+        };
+        s.print(&mut out, d.line, name, ties);
     }
     // Prototypes and mentions in documents are noise once the real definition is shown.
-    let others: Vec<&Def> = defs.iter().skip(1).filter(|d| d.score >= best.score - 9).collect();
+    let others: Vec<&Def> = defs.iter().skip(ties).filter(|d| d.score >= best.score - 9).collect();
     if !others.is_empty() {
         out.push_str("also:");
         for d in others.iter().take(6) {
@@ -881,6 +882,78 @@ pub fn definition(root: &Path, symbol: &str, deadline: Instant) -> Result<String
         }
     }
     Ok(out.trim_end().to_string())
+}
+
+/// A file that holds a definition, with its masked copy.
+struct Source {
+    path: String,
+    text: String,
+    masked: String,
+    fam: Family,
+}
+
+impl Source {
+    fn read(file: &Path, path: String) -> Option<Self> {
+        let mut buf = Vec::new();
+        if !read_text(file, &mut buf) {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&buf).into_owned();
+        let masked = mask(&text, &path);
+        let fam = family(&path);
+        Some(Self { path, text, masked, fam })
+    }
+
+    /// One line that tells this definition from others with the same name.
+    fn list(&self, out: &mut String, line: usize) {
+        let code: Vec<&str> = self.masked.lines().collect();
+        let Some(signature) = self.text.lines().nth(line).filter(|_| line < code.len()) else { return };
+        let owner = ancestors(&code, line).find_map(|l| {
+            if code[l].trim_start().starts_with("impl") {
+                return Some(code[l].trim().trim_end_matches('{').trim_end());
+            }
+            first_defined(code[l], self.fam).filter(|d| d.2 == SCOPE).map(|(s, e, _)| &code[l][s..e])
+        });
+        let _ = write!(out, "{}:{} ", self.path, line + 1);
+        if let Some(o) = owner {
+            let _ = write!(out, "[{}] ", clip(o, 60));
+        }
+        let _ = writeln!(out, "{}", clip(signature.trim(), 110).trim_end_matches('{').trim_end());
+    }
+
+    /// The body of the definition, shortened when it is one of several.
+    fn print(&self, out: &mut String, line: usize, name: &str, shown: usize) {
+        let lines: Vec<&str> = self.text.lines().collect();
+        let code: Vec<&str> = self.masked.lines().collect();
+        if line >= code.len() || code.len() != lines.len() {
+            return;
+        }
+        let mut end = body_end(&code, line, self.fam);
+        if self.fam == Family::Indented {
+            // A body can end in a docstring, whose lines are blank in the masked copy.
+            let blank = (end + 1..code.len()).take_while(|&l| code[l].trim().is_empty());
+            let text = |l: &usize| !lines[*l].trim().is_empty() && !lines[*l].trim_start().starts_with('#');
+            end = blank.filter(text).last().unwrap_or(end);
+        }
+        let _ = writeln!(out, "{}:{}-{}", self.path, line + 1, end + 1);
+        let body = &lines[line..=end];
+        let (max_lines, max_bytes) = (MAX_BODY_LINES / shown, MAX_BODY_BYTES / shown);
+        if (body.len() > max_lines || body.iter().map(|l| l.len() + 1).sum::<usize>() > max_bytes)
+            && type_header(code[line], name, self.fam)
+        {
+            outline(out, body, &code[line..=end], line, self.fam);
+            return;
+        }
+        let from = out.len();
+        for (n, l) in body.iter().enumerate() {
+            if n == max_lines || out.len() - from > max_bytes {
+                let _ = writeln!(out, "[{} more lines]", end + 1 - line - n);
+                break;
+            }
+            out.push_str(clip(l, MAX_LINE));
+            out.push('\n');
+        }
+    }
 }
 
 /// Cut `s` to at most `max` bytes without splitting a character.

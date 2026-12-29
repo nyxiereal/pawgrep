@@ -20,7 +20,7 @@ const WINDOW: usize = 30;
 /// Functions up to this many lines are shown whole.
 const MAX_PLACE: usize = 50;
 const MAX_OUTPUT: usize = 1600;
-pub const DEFAULT_LIMIT: usize = 5;
+pub const DEFAULT_LIMIT: usize = 8;
 pub const MAX_LIMIT: usize = 20;
 
 pub struct Matcher {

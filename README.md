@@ -47,8 +47,8 @@ Cursor (`~/.cursor/mcp.json`) and Antigravity (`~/.gemini/config/mcp_config.json
 
 ## Tools
 
-- `search(query, root?, limit?)` returns up to five ranked places by default.
-- `definition(symbol, root?)` prints the source of a function, type or constant. It accepts `name` or `Owner.name`.
+- `search(query, root?, limit?)` returns up to eight ranked places by default.
+- `definition(symbol, root?)` prints the source of a function, type or constant. It accepts `name` or `Owner.name`. When several definitions fit equally well, it shows up to three and lists more with their owners, so it never guesses.
 
 `root` defaults to the directory the agent runs in. Both tool definitions together are about 900 characters. For exact strings, `rg` is still the right tool.
 
