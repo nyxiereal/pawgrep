@@ -256,6 +256,8 @@ pub fn search(root: &Path, query: &str, limit: usize, deadline: Instant) -> Resu
 
     // Give every query word a vote at file level, even when it is common in the project.
     let all_weight = n as f32 + all_idf;
+    // The larger the tree, the more files match a few words by chance, so matching all of them counts for more.
+    let coverage = 0.3 + 0.5 * (((total.max(1) as f32).log10() - 4.0) / 2.0).clamp(0.0, 1.0);
     let mut ranked: Vec<(f32, &Hit)> = hits
         .iter()
         .map(|h| {
@@ -274,7 +276,7 @@ pub fn search(root: &Path, query: &str, limit: usize, deadline: Instant) -> Resu
                     covered += weight;
                 }
             }
-            (score * (0.7 + 0.3 * covered / all_weight) * path_weight(&h.rel, wants_tests), h)
+            (score * (1.0 - coverage + coverage * covered / all_weight) * path_weight(&h.rel, wants_tests), h)
         })
         .collect();
     ranked.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.rel.cmp(&b.1.rel)));

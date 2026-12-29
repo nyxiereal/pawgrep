@@ -4,11 +4,12 @@ pawgrep finds code for coding agents. You describe what you are looking for, and
 
 ```console
 $ pawgrep listen together host transfer to another participant
+shared/src/commonMain/kotlin/com/metrolist/shared/ui/listentogether/ListenTogetherScreen.kt:1655-1677 ListenTogetherRoomScreen
+  1655: SectionTitle(stringResource(Res.string.listen_together_participants))
+shared/src/commonMain/kotlin/com/metrolist/shared/listentogether/ListenTogetherManager.kt:682-709 transferHost
+  706: if (_role.value != ListenTogetherRoomRole.HOST || userId == _userId.value) return
 docs/listen-together.md:38-66
   38: The new host loads the room track and syncs playback even when paused. A transfer keeps the current position.
-shared/src/commonMain/kotlin/.../ListenTogetherManager.kt:682-709 fun requestSync()
-  705: fun transferHost(userId: String) {
-  706: if (_role.value != ListenTogetherRoomRole.HOST || userId == _userId.value) return
 ...
 $ pawgrep def ListenTogetherManager.transferHost
 ```
@@ -40,7 +41,7 @@ Cursor (`~/.cursor/mcp.json`) and Antigravity (`~/.gemini/config/mcp_config.json
 - `search(query, root?, limit?)` returns up to five ranked places by default.
 - `definition(symbol, root?)` prints the source of a function, type or constant. It accepts `name` or `Owner.name`.
 
-`root` defaults to the directory the agent runs in. Both tool definitions together are about 850 characters. For exact strings, `rg` is still the right tool.
+`root` defaults to the directory the agent runs in. Both tool definitions together are about 900 characters. For exact strings, `rg` is still the right tool.
 
 ## How it works
 
@@ -69,16 +70,17 @@ These compare pawgrep 0.1.0 with zvec-grep 0.3.1 (Potion Code embeddings, hybrid
 
 | Android tree | pawgrep | zvec-grep |
 |---|---:|---:|
-| Files indexed | 1,894,723 | 749,063 |
-| Written during a full build | 1.67 GB | 1,584 GB |
-| Index size | 0.82 GB | 106 GB |
+| Files indexed | 1,878,336 | 749,063 |
+| Written during a full build | 1.0 GB | 1,584 GB |
+| Peak RAM during a full build | 167 MB | not measured |
+| Index size | 0.49 GB | 106 GB |
 
 For ranking, each query is the subject of a real commit, and a hit means that a file changed by that commit is in the top five.
 
 | Top-five hit rate | Queries | pawgrep | zvec-grep |
 |---|---:|---:|---:|
-| Four repositories used to check parameters | 280 | 0.74 | 0.62 |
-| Six other repositories | 279 | 0.71 | 0.68 |
+| Four repositories used to check parameters | 280 | 0.75 | 0.62 |
+| Six other repositories | 279 | 0.75 | 0.68 |
 | Android tree | 54 | 0.44 | 0.33 |
 
 pawgrep matches words, not meaning. If the query and the code share no words, it finds nothing useful.
