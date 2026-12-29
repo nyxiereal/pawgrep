@@ -1148,26 +1148,45 @@ impl Index {
         };
         let (word, compound) = word_of(name)?;
         let owner_word = owner.and_then(word_of);
-        let mut found: Vec<(u8, PathBuf)> = Vec::new();
+        let mut found = BinaryHeap::<(u8, PathBuf)>::new();
+        let mut total = 0;
         for (seg, tombs) in self.segments() {
             let (a, b) = seg.range(&self.prefix);
             let with_owner = owner_word.as_ref().map(|(w, c)| seg.postings(key(CONTENT, w, *c))).unwrap_or_default();
             let defined = seg.postings(key(DEFINED, &word, compound));
+            let (mut input, mut path, mut next) = (&[][..], Vec::new(), 0);
             for id in seg.postings(key(CONTENT, &word, compound)) {
-                if id >= a && id < b && tombs.binary_search(&id).is_err() {
-                    let path = self.full(seg, id);
-                    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
-                    let named = stem == name || owner.is_some_and(|o| stem == o);
-                    let missing = |ids: &[u32]| u8::from(ids.binary_search(&id).is_err());
-                    let rank = if named { 0 } else { 1 + 2 * missing(&defined) + missing(&with_owner) };
-                    found.push((rank, path));
+                if id < a || id >= b || tombs.binary_search(&id).is_ok() {
+                    continue;
+                }
+                total += 1;
+                // Ids increase, so decode each shared prefix at most once per block.
+                let start = id as usize / PATH_BLOCK * PATH_BLOCK;
+                if next <= start {
+                    (input, path) = seg.paths_from(start as u32);
+                    next = start;
+                }
+                while next <= id as usize {
+                    if read_path(&mut input, &mut path).is_none() {
+                        path.clear();
+                    }
+                    next += 1;
+                }
+                let rel = Path::new(std::ffi::OsStr::from_bytes(&path));
+                let stem = rel.file_stem().unwrap_or_default().to_string_lossy();
+                let named = stem == name || owner.is_some_and(|o| stem == o);
+                let missing = |ids: &[u32]| u8::from(ids.binary_search(&id).is_err());
+                let rank = if named { 0 } else { 1 + 2 * missing(&defined) + missing(&with_owner) };
+                if found.len() < cap {
+                    found.push((rank, rel.to_owned()));
+                } else if let Some(mut worst) = found.peek_mut()
+                    && (rank, rel) < (worst.0, worst.1.as_path())
+                {
+                    *worst = (rank, rel.to_owned());
                 }
             }
         }
-        let total = found.len();
-        found.sort_unstable();
-        found.truncate(cap);
-        Some((found.into_iter().map(|f| f.1).collect(), total))
+        Some((found.into_sorted_vec().into_iter().map(|(_, p)| self.root.join(p)).collect(), total))
     }
 }
 
@@ -1200,6 +1219,17 @@ mod tests {
         let root = dir.join("project");
         let base = segment(dir, &root, "base.idx", files, &[]);
         Index { base, delta: None, root, prefix: prefix.as_bytes().to_vec(), stats: OnceLock::new() }
+    }
+
+    #[test]
+    fn symbol_cap_keeps_path_order_and_late_named_matches_across_segments() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ix = index(dir.path(), "", &[("a.rs", b"quartz"), ("a/a.rs", b"quartz"), ("b.rs", b"quartz")]);
+        ix.delta = Some(segment(dir.path(), &ix.root, "delta.idx", &[("quartz.rs", b"quartz")], &[2]));
+        let (paths, total) = ix.files_with_symbol("quartz", None, 2).unwrap();
+        assert_eq!(total, 3);
+        assert_eq!(paths, [ix.root.join("quartz.rs"), ix.root.join("a/a.rs")]);
+        assert_eq!(ix.files_with_symbol("quartz", None, 0), Some((Vec::new(), 3)));
     }
 
     #[test]
