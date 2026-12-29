@@ -219,7 +219,7 @@ fn line_end(b: &[u8], i: usize) -> usize {
 }
 
 fn find(b: &[u8], from: usize, what: &[u8]) -> Option<usize> {
-    b.get(from..)?.windows(what.len()).position(|w| w == what).map(|n| from + n)
+    memchr::memmem::find(b.get(from..)?, what).map(|n| from + n)
 }
 
 /// How many `#` a raw string opens with. Calx leaves out the `r` of Rust.
@@ -356,6 +356,13 @@ mod tests {
         check("a.cs", "\"\"\"\"\n \"\"\" }\n\"\"\"\" {", "\"\"\"\"\n      \n     {");
         check("a.cs", "x = @\"a\\\"; {", "x = @\"  \"; {");
         check("a.cs", "$@\"}\n\"\"}\" {", "$@\" \n     {");
+    }
+
+    #[test]
+    fn shorter_runs_of_quotes_do_not_end_a_raw_string() {
+        let quotes = "\"".repeat(32_768);
+        let text = format!("{quotes}a{}b{quotes} after", &quotes[1..]);
+        assert_eq!(mask(&text, "x.cs"), format!("{quotes}{} after", " ".repeat(2 * quotes.len() + 1)));
     }
 
     #[test]
