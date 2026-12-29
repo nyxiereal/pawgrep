@@ -86,7 +86,7 @@ pub fn mask(text: &str, path: &str) -> String {
             (i, e, e)
         } else if templates && (c == b'"' || c == b'\'' && ext == "dart") {
             let width = quote_width(b, i);
-            let e = template_end(b, i, width, &mut regex);
+            let e = template_end(b, i, width, fam == Family::Kotlin, &mut regex);
             (i + width, if width == 3 { e + 3 } else { e }, e + width)
         } else if ext == "cs" && b[i..].starts_with(b"\"\"\"") {
             // A C# raw string closes with as many quotes as it opens with.
@@ -94,7 +94,11 @@ pub fn mask(text: &str, path: &str) -> String {
             let e = find(b, i + width, &b[i..i + width]).map_or(b.len(), |e| e + width);
             (i + width, e, e)
         } else if triple && quote && next == c && b.get(i + 2) == Some(&c) {
-            let e = find(b, i + 3, &[c; 3]).unwrap_or(b.len());
+            let mut e = find(b, i + 3, &[c; 3]).unwrap_or(b.len());
+            // A Java text block may end with an escaped quote just before the delimiter.
+            while ext == "java" && e < b.len() && b[..e].iter().rev().take_while(|&&q| q == b'\\').count() % 2 == 1 {
+                e = find(b, e + 1, &[c; 3]).unwrap_or(b.len());
+            }
             // The closing quotes may sit left of the code, so they must not look like the end of a block.
             (i + 3, (e + 3).min(b.len()), (e + 3).min(b.len()))
         } else if c == b'"' && matches!(ext, "rs" | "calx") && raw_hashes(b, i, ext == "calx").is_some() {
@@ -116,7 +120,7 @@ pub fn mask(text: &str, path: &str) -> String {
             let e = if fam == Family::Go {
                 memchr::memchr(c, &b[i + 1..]).map_or(b.len(), |at| i + 1 + at)
             } else {
-                template_end(b, i, 1, &mut regex)
+                template_end(b, i, 1, false, &mut regex)
             };
             (i + 1, e, e + 1)
         } else if c == b'\'' {
@@ -272,7 +276,7 @@ fn quote_width(b: &[u8], i: usize) -> usize {
 }
 
 /// Track nested templates iteratively so deeply nested input cannot overflow the call stack.
-fn template_end(b: &[u8], open: usize, mut width: usize, regex: &mut RegexScan) -> usize {
+fn template_end(b: &[u8], open: usize, mut width: usize, kotlin: bool, regex: &mut RegexScan) -> usize {
     let quote = b[open];
     // Each expression remembers the enclosing delimiter width and its own brace depth.
     let mut expressions = Vec::new();
@@ -288,6 +292,12 @@ fn template_end(b: &[u8], open: usize, mut width: usize, regex: &mut RegexScan) 
                 i += 2;
             } else if c == quote && (width == 1 || quote_width(b, i) == 3) || c == b'\n' && width == 1 && quote != b'`'
             {
+                // Kotlin keeps extra quotes before the closing triple as part of the string.
+                if width == 3 && kotlin {
+                    while b.get(i + 3) == Some(&quote) {
+                        i += 1;
+                    }
+                }
                 if expressions.is_empty() {
                     return i;
                 }
@@ -372,6 +382,13 @@ mod tests {
         check("x.ts", "=/[=/[=/[\n=/[a]/", "=/[=/[=/[\n=/   /");
         let text = "/[=".repeat(100_000);
         check("x.ts", &text, &text);
+    }
+
+    #[test]
+    fn quotes_before_triple_delimiters_keep_the_rest_of_the_line() {
+        for (path, text) in [("a.kt", r#"Regex("""capture"""").find(s)"#), ("A.java", "@Note(\"\"\"\nend\\\"\"\"\")")] {
+            assert!(mask(text, path).ends_with(')'), "{path}: {text}");
+        }
     }
 
     #[test]

@@ -537,6 +537,7 @@ pub fn body_within(lines: &[&str], start: usize, fam: Family, limit: usize) -> O
         let next = lines[n + 1..].iter().take(32).map(|l| l.trim_start()).find(|l| !l.is_empty()).unwrap_or("");
         let carries_on = |rest: &str| {
             rest.starts_with(['{', '.', '=', '?', ',', '|', '&', '[', '>', ':'])
+                || is_type && rest.starts_with("permits ")
                 || words(rest).next().is_some_and(|w| {
                     // After a C++ signature these qualify it. Elsewhere they start the next declaration.
                     let qualifier = !matches!(w, "const" | "override" | "noexcept")
@@ -1262,6 +1263,7 @@ mod tests {
             ("a.kt", "val a = 1\nval b = 2", 0),
             ("a.kt", "class A(\n    val x: Int,\n) : B(),\n    C,\n    D {\n  x\n}\ny", 6),
             ("a.java", "class A implements B,\n    C {\n  x;\n}\ny", 3),
+            ("a.java", "sealed class A extends B\n    permits C {\n  int x;\n}\ny", 3),
             ("a.java", "class A extends X implements\n    B,\n    C\n{\n  x;\n}\ny", 5),
             ("a.java", "void f() throws\n    B,\n    C\n{\n  x;\n}\ny", 5),
             ("a.kt", "const val A = 1\nconst val B = 2\nconst val C = 3", 0),
