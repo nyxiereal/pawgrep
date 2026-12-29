@@ -47,7 +47,7 @@ pub fn mask(text: &str, path: &str) -> String {
         || matches!(ext, "php" | "sql" | "dart" | "groovy");
     let triple = matches!(
         ext,
-        "py" | "pyi" | "kt" | "kts" | "java" | "scala" | "swift" | "groovy" | "dart" | "ex" | "exs" | "jl"
+        "py" | "pyi" | "kt" | "kts" | "java" | "scala" | "swift" | "groovy" | "dart" | "ex" | "exs" | "jl" | "cs"
     );
     let templates = matches!(ext, "kt" | "kts" | "dart" | "groovy");
     let slash_quotes = slashes && !hash && !matches!(fam, Family::Script | Family::Go);
@@ -70,6 +70,12 @@ pub fn mask(text: &str, path: &str) -> String {
         } else if slashes && c == b'/' && next == b'*' {
             let e = comment_end(b, i + 2, matches!(ext, "rs" | "kt" | "kts" | "swift"));
             (i, e, e)
+        } else if fam == Family::Script && c == b'/' && regex_starts(b, i) {
+            let e = regex_end(b, i);
+            e.map_or((i, i, i + 1), |e| (i + 1, e, e + 1))
+        } else if c == b'"' && ext == "cs" && verbatim(b, i) {
+            let e = verbatim_end(b, i);
+            (i + 1, e, e + 1)
         } else if hash && c == b'#' && (i == 0 || b[i - 1].is_ascii_whitespace()) {
             let e = line_end(b, i);
             (i, e, e)
@@ -116,6 +122,54 @@ pub fn mask(text: &str, path: &str) -> String {
         i = resume;
     }
     String::from_utf8(out).unwrap_or_else(|_| text.to_string())
+}
+
+/// True when a slash at `i` starts a regular expression and does not divide.
+fn regex_starts(b: &[u8], i: usize) -> bool {
+    let before = b[..i].trim_ascii_end();
+    let Some(&last) = before.last() else { return true };
+    if b"(,=[!&|?:;{}+-*%~^<>".contains(&last) {
+        // `</div>` and `<br/>` are markup.
+        return !(last == b'<' && before.len() == i);
+    }
+    let word = before.iter().rev().take_while(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'$')).count();
+    [&b"return"[..], b"case", b"in", b"of", b"typeof", b"void", b"throw", b"yield", b"await"]
+        .contains(&&before[before.len() - word..])
+}
+
+/// The slash that closes a regular expression on the same line.
+fn regex_end(b: &[u8], open: usize) -> Option<usize> {
+    let mut class = false;
+    let mut i = open + 1;
+    while i < b.len() && b[i] != b'\n' {
+        match b[i] {
+            b'\\' => i += 1,
+            b'[' => class = true,
+            b']' => class = false,
+            b'/' if !class => return Some(i),
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// True for the quote of a C# string such as `@"..."` or `$@"..."`, which may span lines.
+fn verbatim(b: &[u8], quote: usize) -> bool {
+    b[..quote].ends_with(b"@") || b[..quote].ends_with(b"@$")
+}
+
+/// The quote that closes a C# verbatim string, where `""` stands for one quote.
+fn verbatim_end(b: &[u8], open: usize) -> usize {
+    let mut i = open + 1;
+    while let Some(at) = memchr::memchr(b'"', &b[i.min(b.len())..]) {
+        i += at;
+        if b.get(i + 1) != Some(&b'"') {
+            return i;
+        }
+        i += 2;
+    }
+    b.len()
 }
 
 fn line_end(b: &[u8], i: usize) -> usize {
@@ -242,6 +296,12 @@ mod tests {
         check("a.kt", "\"\"\"\n\"}\n\"\"\" }", "\"\"\"\n  \n    }");
         check("a.js", "it's {\n'x}'", "it'   \n'  '");
         check("a.md", "it's {", "it's {");
+        check("a.ts", "x = /[`/{]+/g; {", "x = /      /g; {");
+        check("a.ts", "s.replace(/[\",]/, a) {", "s.replace(/    /, a) {");
+        check("a.ts", "a / b / c; {", "a / b / c; {");
+        check("a.tsx", "<b>{x}</b><br/> `a`", "<b>{x}</b><br/> ` `");
+        check("a.cs", "x = @\"a\\\"; {", "x = @\"  \"; {");
+        check("a.cs", "$@\"}\n\"\"}\" {", "$@\" \n   \" {");
     }
 
     #[test]
@@ -284,7 +344,7 @@ mod tests {
 
     #[test]
     fn keeps_length_on_odd_input() {
-        for path in ["a.rs", "a.py", "a.ts", "a.go", "a.kt", "a.c", "a.sh", "a.lua"] {
+        for path in ["a.cs", "a.rs", "a.py", "a.ts", "a.go", "a.kt", "a.c", "a.sh", "a.lua"] {
             for text in [
                 "\"",
                 "'",
@@ -297,6 +357,11 @@ mod tests {
                 "\"\\",
                 "'\\",
                 "ż'ó'\"ł",
+                "@\"",
+                "/",
+                "/[",
+                "=/\\",
+                "@\"\"",
                 "#",
                 "//",
                 "`${\"",

@@ -340,6 +340,10 @@ pub fn import_lines(code: &[&str]) -> Vec<bool> {
                 }
             }
             left -= 1;
+            // `package a {` in Scala opens a block of code, not a list of names.
+            if l.starts_with("package ") {
+                return true;
+            }
             for c in l.bytes() {
                 depth += i32::from(matches!(c, b'(' | b'{')) - i32::from(matches!(c, b')' | b'}'));
             }

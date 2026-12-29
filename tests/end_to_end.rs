@@ -425,3 +425,16 @@ fn large_source_files_are_read() {
     assert!(e.ok(&["needle_in_big_file"]).contains("src/big.rs:"));
     assert_eq!(e.ok(&["quokka"]).trim(), "no matches");
 }
+
+#[test]
+fn types_beat_their_destructors() {
+    let e = Env::new();
+    e.write("widget.h", "class Widget {\n public:\n  virtual ~Widget() {}\n};\n");
+    e.write("widget.cpp", "Widget::~Widget() {\n  a();\n}\nWidget::Widget() {\n  b();\n}\n");
+    e.write(
+        "m.scala",
+        "package object models {\n  class UserProfile {\n    def displayName(): Int = {\n      1\n    }\n  }\n}\n",
+    );
+    assert!(e.ok(&["def", "Widget"]).starts_with("widget.h:1-4"));
+    assert!(e.ok(&["def", "UserProfile.displayName"]).starts_with("m.scala:3-5"));
+}

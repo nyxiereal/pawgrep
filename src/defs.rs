@@ -59,7 +59,7 @@ const BINDINGS: &[&str] =
 const METHOD_WORDS: &[&str] =
     &["async", "static", "public", "private", "protected", "readonly", "get", "set", "override", "abstract", "declare"];
 const CONSTRUCTOR_WORDS: &[&str] =
-    &["public", "private", "protected", "internal", "explicit", "inline", "constexpr", "static"];
+    &["public", "private", "protected", "internal", "explicit", "inline", "constexpr", "static", "virtual"];
 /// Script keywords that a parenthesis and a block can follow.
 const SCRIPT_CONTROL: &[&str] =
     &["if", "for", "while", "switch", "catch", "with", "function", "super", "return", "await"];
@@ -267,7 +267,14 @@ pub fn def_strength(line: &str, start: usize, end: usize, fam: Family) -> u8 {
     if past.starts_with('(') {
         match fam {
             Family::TypeFirst => {
-                let typed = !trimmed.is_empty()
+                // `ready && check(x)` and `a * check(x)` are expressions.
+                let expression = trimmed.contains("&&")
+                    || trimmed.contains(" * ")
+                    || trimmed.contains(" ? ")
+                    || trimmed.contains(" & ");
+                let named = trimmed.ends_with('~') || words(trimmed).next().is_some();
+                let typed = named
+                    && !expression
                     && (trimmed.ends_with([' ', '\t', '*', '&', '~']) || trimmed.ends_with("::"))
                     && trimmed.chars().all(|c| is_ident(c) || " \t_*&:<>,[]~@?.".contains(c))
                     // A lone colon introduces a supertype or an annotation, not a return type.
@@ -277,7 +284,8 @@ pub fn def_strength(line: &str, start: usize, end: usize, fam: Family) -> u8 {
                 let alone = pre.is_empty() && !after.trim_end().ends_with([';', ',']);
                 if typed || alone {
                     // A constructor repeats the name of its type, and the type is the better answer.
-                    let constructor = words(trimmed).all(|w| CONSTRUCTOR_WORDS.contains(&w))
+                    let constructor = trimmed.ends_with('~')
+                        || words(trimmed).all(|w| CONSTRUCTOR_WORDS.contains(&w))
                         || trimmed.ends_with("::") && words(trimmed).next_back() == line.get(start..end);
                     return if after.trim_end().ends_with(';') {
                         PROTOTYPE
@@ -593,13 +601,15 @@ fn scan(path: &Path, rel: &str, buf: &[u8], symbol: &str, owner: Option<&str>, o
     let imports = crate::search::import_lines(&lines);
     let mut found = 0;
     let mut go_block = false;
+    // Files that never mention the owner need no tracking.
+    let tracked = owner.filter(|o| text.contains(o));
     // The blocks open around the current line, as indent and whether the line that opens them names the owner.
     // This is `ancestors` in one forward pass.
     let mut blocks: Vec<(usize, bool)> = Vec::new();
     let mut owners = 0;
     let mut opener = None;
     for (n, line) in lines.iter().enumerate() {
-        if let Some(o) = owner {
+        if let Some(o) = tracked {
             if let Some(block) = opener.take() {
                 blocks.push(block);
                 owners += usize::from(block.1);
@@ -974,6 +984,9 @@ mod tests {
             ("A.java", "    public static final String TAG = \"x\";", "String"),
             ("a.c", "struct foo *bar(int x)", "foo"),
             ("a.c", "    struct foo x;", "foo"),
+            ("a.c", "    && ec_tell(&dec) + 17", "ec_tell"),
+            ("a.c", "    ready && check(s)", "check"),
+            ("a.c", "    x = a * check(s)", "check"),
             ("a.py", "x = 1  # def parse(", "parse"),
             ("a.rs", "fn outline(out: &mut String, lines: &[&str]) {", "String"),
             ("a.calx", "fn hotbar(network: mut Network, on: bool) {", "Network"),
