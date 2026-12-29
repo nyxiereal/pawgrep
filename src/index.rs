@@ -707,7 +707,9 @@ fn write_segment(root: &Path, dir: &Path, name: &str, parts: Vec<Listed>, tombs:
     }
     f.sync_all()?;
     fs::rename(&tmp, dir.join(name))?;
-    Ok(total + written.into_inner())
+    // Make the new base durable before removing the delta needed by the old one.
+    File::open(dir)?.sync_all()?;
+    Ok(total + HEADER as u64 + written.into_inner())
 }
 
 fn merge(mut readers: Vec<Run>, w: &mut Counted<BufWriter<File>>) -> io::Result<Vec<(u64, u64)>> {
@@ -824,20 +826,25 @@ fn same_delta(root: &Path, dir: &Path, base: u64, fresh: &Listed, tombs: &[u32])
         && fresh.files.iter().enumerate().all(|(id, f)| delta.meta(id as u32) == *f)
 }
 
-fn build_once(root: &Path, force: bool) -> io::Result<Report> {
-    let dir = dir_for(root);
-    fs::create_dir_all(&dir)?;
+fn lock_index(dir: &Path) -> io::Result<File> {
     let lock = File::options().create(true).truncate(false).write(true).open(dir.join("lock"))?;
     // SAFETY: flock on a descriptor this function owns.
     if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
         return Err(io::Error::other("another process is indexing this tree"));
     }
     // Leftovers of a build that was killed.
-    for e in fs::read_dir(&dir)?.flatten() {
+    for e in fs::read_dir(dir)?.flatten() {
         if e.path().extension().is_some_and(|x| x == "tmp") {
             fs::remove_file(e.path())?;
         }
     }
+    Ok(lock)
+}
+
+fn build_once(root: &Path, force: bool) -> io::Result<Report> {
+    let dir = dir_for(root);
+    fs::create_dir_all(&dir)?;
+    let _lock = lock_index(&dir)?;
     let started = SystemTime::now();
     let (mut parts, incomplete) = list(root)?;
     let files = parts.iter().map(|p| p.files.len()).sum();
@@ -909,11 +916,20 @@ fn build_once(root: &Path, force: bool) -> io::Result<Report> {
 /// Delete the index for `root`. False when there was none.
 pub fn drop_index(root: &Path) -> io::Result<bool> {
     let dir = dir_for(root);
-    if !dir.join("base.idx").exists() {
+    if !dir.try_exists()? {
         return Ok(false);
     }
-    fs::remove_dir_all(dir)?;
-    Ok(true)
+    let _lock = lock_index(&dir)?;
+    let remove = |name| match fs::remove_file(dir.join(name)) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    };
+    let had = remove("base.idx")?;
+    File::open(&dir)?.sync_all()?;
+    // Keep the lock inode so a concurrent builder cannot acquire a different lock.
+    remove("delta.idx")?;
+    Ok(had)
 }
 
 pub struct Index {

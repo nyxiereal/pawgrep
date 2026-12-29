@@ -623,3 +623,18 @@ fn unchanged_refresh_verifies_the_base_and_delta_without_rewriting_them() {
     assert!(e.ok(&["def", "added_later"]).contains("src/added.rs"));
     assert!(e.ok(&["def", "resume_playback"]).contains("no definition"));
 }
+
+#[test]
+fn drop_respects_the_build_lock() {
+    use std::os::fd::AsRawFd;
+    let e = Env::new();
+    e.ok(&["index"]);
+    let dir = index_files(&e.dir.path().join("data"))[0].parent().unwrap().to_owned();
+    let lock = fs::File::open(dir.join("lock")).unwrap();
+    // SAFETY: the lock file stays open across the child process.
+    assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) }, 0);
+    assert!(!e.run(&["index", "--drop"]).0);
+    assert!(dir.join("base.idx").exists());
+    drop(lock);
+    assert!(e.ok(&["index", "--drop"]).contains("deleted"));
+}
