@@ -229,7 +229,7 @@ pub fn def_strength(line: &str, start: usize, end: usize, fam: Family) -> u8 {
             && gap.starts_with([' ', '\t'])
             && typed
             && !after.is_empty()
-            && !after.starts_with(['(', ')', '*', '&', '>', '{', '['])
+            && !after.starts_with(['(', ')', '*', '&', '<', '>', '{', '['])
         {
             return shallow(VALUE);
         }
@@ -734,6 +734,7 @@ mod tests {
             ("A.java", "public class A implements Parcelable {", "Parcelable"),
             ("A.java", "class A extends Base {", "Base"),
             ("A.java", "    private final Context context;", "Context"),
+            ("A.java", "    private static List<Integer> ids(String a) {", "List"),
             ("A.java", "    public static final String TAG = \"x\";", "String"),
             ("a.c", "struct foo *bar(int x)", "foo"),
             ("a.c", "    struct foo x;", "foo"),
@@ -790,7 +791,13 @@ mod tests {
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(enclosing(&lines, 4, Family::Kotlin), Some(0));
         assert_eq!(enclosing(&lines, 9, Family::Kotlin), Some(6));
-        let java = ["class A {", "  static final int X = 1;", "  private static int f(int a) {", "    use(a);", "  }"];
+        let java = [
+            "class A {",
+            "  static final int X = 1;",
+            "  private static List<Integer> f(int a) {",
+            "    use(a);",
+            "  }",
+        ];
         assert_eq!(enclosing(&java, 3, Family::TypeFirst), Some(2));
         assert_eq!(enclosing(&java, 1, Family::TypeFirst), Some(0));
     }
