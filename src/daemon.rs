@@ -48,7 +48,10 @@ pub fn socket_path() -> PathBuf {
 
 /// Run one tool call in this process.
 pub fn run(tool: &str, args: &Value, cwd: &Path) -> Result<String, String> {
-    let _slot = Slot::take();
+    run_in_slot(Slot::take(), tool, args, cwd)
+}
+
+fn run_in_slot(_slot: Slot, tool: &str, args: &Value, cwd: &Path) -> Result<String, String> {
     let text = |k: &str| args.get(k).and_then(Value::as_str);
     let need = |k: &str| text(k).filter(|s| !s.trim().is_empty()).ok_or(format!("{k} is required"));
     let deadline = Instant::now() + TIME_LIMIT;
@@ -133,6 +136,13 @@ pub(crate) fn read_request(input: &mut impl BufRead, line: &mut Vec<u8>) -> io::
     Ok(n)
 }
 
+fn disconnected(stream: &UnixStream) -> bool {
+    // EOF alone can mean the client finished writing and still expects a reply.
+    let mut fd = libc::pollfd { fd: stream.as_raw_fd(), events: 0, revents: 0 };
+    // SAFETY: fd is one writable pollfd and the stream is borrowed for this call.
+    unsafe { libc::poll(&mut fd, 1, 0) > 0 && fd.revents & libc::POLLHUP != 0 }
+}
+
 fn answer(shared: &Shared, mut stream: &UnixStream) -> io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
@@ -148,9 +158,13 @@ fn answer(shared: &Shared, mut stream: &UnixStream) -> io::Result<()> {
             return stream.write_all(b"{\"stale\":true}\n");
         }
         Ok(req) => {
+            let slot = Slot::take();
+            if disconnected(stream) {
+                return Ok(());
+            }
             let cwd = PathBuf::from(req["cwd"].as_str().unwrap_or("/"));
-            let tool = req["tool"].as_str().unwrap_or("").to_string();
-            std::panic::catch_unwind(|| run(&tool, &req["args"], &cwd))
+            let tool = req["tool"].as_str().unwrap_or("");
+            std::panic::catch_unwind(|| run_in_slot(slot, tool, &req["args"], &cwd))
                 .unwrap_or_else(|_| Err("internal error, see the pawgrep journal".into()))
         }
         Err(e) => Err(format!("bad request: {e}")),
@@ -257,6 +271,15 @@ pub fn call(tool: &str, args: &Value, cwd: &Path) -> Result<String, String> {
         std::thread::sleep(Duration::from_millis(20));
     }
     run(tool, args, cwd)
+}
+
+#[test]
+fn a_client_can_finish_writing_and_still_wait_for_results() {
+    let (client, server) = UnixStream::pair().unwrap();
+    client.shutdown(std::net::Shutdown::Write).unwrap();
+    assert!(!disconnected(&server));
+    drop(client);
+    assert!(disconnected(&server));
 }
 
 #[test]
