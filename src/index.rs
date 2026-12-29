@@ -1044,7 +1044,13 @@ impl Index {
         let mut above = Vec::new();
         path_terms(&String::from_utf8_lossy(&self.prefix), &mut String::new(), |t, c| above.push((t.to_string(), c)));
         let mut df = vec![0; terms.len()];
-        let mut scores: Vec<Vec<f32>> = ranges.iter().map(|r| vec![0.0; (r.1 - r.0) as usize]).collect();
+        let mut scores: Vec<_> = ranges
+            .iter()
+            .map(|r| {
+                let len = (r.1 - r.0) as usize;
+                (vec![0.0; len], vec![0u64; len.div_ceil(64)])
+            })
+            .collect();
         for (t, term) in terms.iter().enumerate() {
             let lists: Vec<_> = segments
                 .iter()
@@ -1102,30 +1108,51 @@ impl Index {
             for (kind, weight) in [(0, 1.0), (1, 0.8), (2, 0.8), (3, 0.8)] {
                 let d = lists.iter().map(|l| l[kind].len()).sum::<usize>() as f32;
                 let idf = (1.0 + (total as f32 - d + 0.5).max(0.0) / (d + 0.5)).ln();
-                for ((list, scores), r) in lists.iter().zip(&mut scores).zip(&ranges) {
+                for ((list, (scores, hits)), r) in lists.iter().zip(&mut scores).zip(&ranges) {
                     for id in &list[kind] {
-                        scores[(id - r.0) as usize] += idf * weight;
+                        let i = (id - r.0) as usize;
+                        scores[i] += idf * weight;
+                        hits[i / 64] |= 1 << (i % 64);
                     }
                 }
             }
         }
-        let mut ranked: Vec<(f32, usize, u32)> = Vec::new();
-        for (n, ((seg, _), r)) in segments.iter().zip(&ranges).enumerate() {
-            for (i, &score) in scores[n].iter().enumerate() {
-                let id = r.0 + i as u32;
-                if score > 0.0 {
-                    // Keep large files in reach so search can score their best sections.
-                    let penalty = 1.0 + seg.meta(id).size.min(120_000) as f32 / 300_000.0;
-                    ranked.push((score / penalty * seg.weight(id), n, id));
-                }
-            }
+        if k == 0 {
+            return (Vec::new(), df, total);
         }
+        let mut ranked: Vec<(f32, usize, u32)> = Vec::new();
         // Ties fall back to the path, so the cut does not depend on which segment holds a file.
         let order = |a: &(f32, usize, u32), b: &(f32, usize, u32)| {
             b.0.total_cmp(&a.0).then_with(|| {
                 if a.1 == b.1 { a.2.cmp(&b.2) } else { segments[a.1].0.path(a.2).cmp(&segments[b.1].0.path(b.2)) }
             })
         };
+        let mut cutoff = 0.0;
+        for (n, ((seg, _), r)) in segments.iter().zip(&ranges).enumerate() {
+            let (scores, hits) = &scores[n];
+            for (block, &mask) in hits.iter().enumerate() {
+                let mut mask = mask;
+                while mask != 0 {
+                    let i = block * 64 + mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    // Both size and path can only reduce the score. Keep ties for the path comparison.
+                    let score = scores[i];
+                    if score <= 0.0 || score < cutoff {
+                        continue;
+                    }
+                    let id = r.0 + i as u32;
+                    let penalty = 1.0 + seg.meta(id).size.min(120_000) as f32 / 300_000.0;
+                    let adjusted = score / penalty * seg.weight(id);
+                    if adjusted >= cutoff {
+                        ranked.push((adjusted, n, id));
+                    }
+                    if ranked.len() == k.saturating_mul(2) {
+                        cutoff = ranked.select_nth_unstable_by(k, order).1.0;
+                        ranked.truncate(k);
+                    }
+                }
+            }
+        }
         if ranked.len() > k {
             ranked.select_nth_unstable_by(k, order);
             ranked.truncate(k);
@@ -1230,6 +1257,21 @@ mod tests {
         assert_eq!(total, 3);
         assert_eq!(paths, [ix.root.join("quartz.rs"), ix.root.join("a/a.rs")]);
         assert_eq!(ix.files_with_symbol("quartz", None, 0), Some((Vec::new(), 3)));
+    }
+
+    #[test]
+    fn candidate_cutoff_keeps_later_ties_and_better_matches() {
+        let dir = tempfile::tempdir().unwrap();
+        let base =
+            [("a.rs", b"pear".as_slice()), ("b.rs", b"pear"), ("c.rs", b"pear"), ("d.rs", b"pear"), ("e.rs", b"pear")];
+        let mut ix = index(dir.path(), "", &base);
+        let fresh = [("aa.rs", b"pear".as_slice()), ("z.rs", b"pear mango")];
+        ix.delta = Some(segment(dir.path(), &ix.root, "delta.idx", &fresh, &[0]));
+        let terms = query_terms("pear mango");
+        let (mut paths, df, total) = ix.candidates(&terms, 2);
+        paths.sort();
+        assert_eq!(paths, [ix.root.join("aa.rs"), ix.root.join("z.rs")]);
+        assert_eq!(ix.candidates(&terms, 0), (vec![], df, total));
     }
 
     #[test]
