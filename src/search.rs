@@ -28,7 +28,7 @@ pub struct Matcher {
     ac: AhoCorasick,
     letters_only: bool,
     exact_stem: Vec<bool>,
-    finders: Vec<Finder<'static>>,
+    finders: Vec<(Finder<'static>, u32)>,
 }
 
 impl Matcher {
@@ -41,7 +41,19 @@ impl Matcher {
             .map_err(|e| e.to_string())?;
         // Bound the number of passes over each block for long queries.
         let finders = if terms.len() <= 24 {
-            terms.iter().map(|t| Finder::new(&t.text).into_owned()).collect()
+            terms
+                .iter()
+                .enumerate()
+                .map(|(i, term)| {
+                    let mut requires = 0;
+                    for (j, part) in terms[..i].iter().enumerate() {
+                        if term.text.contains(&part.text) {
+                            requires |= 1 << j;
+                        }
+                    }
+                    (Finder::new(&term.text).into_owned(), requires)
+                })
+                .collect()
         } else {
             Vec::new()
         };
@@ -98,9 +110,15 @@ impl Matcher {
                 // Only ASCII letters can turn into lowercase letters when bit 5 is set.
                 *dst = if self.letters_only { src | 0x20 } else { src.to_ascii_lowercase() };
             }
-            for (t, finder) in self.finders.iter().enumerate() {
+            let mut seen = 0u32;
+            for (t, (finder, requires)) in self.finders.iter().enumerate() {
+                if requires & !seen != 0 {
+                    continue;
+                }
                 let mut from = 0;
                 while let Some(offset) = finder.find(&chunk[from..]) {
+                    // A compound can contain this literal in the lookahead or inside a word.
+                    seen |= 1 << t;
                     let at = from + offset;
                     if at >= BLOCK {
                         break;
@@ -794,6 +812,9 @@ mod tests {
             input.extend_from_slice(b"resolvers FooFoo foo_foo\xff");
             check(&m, &input);
         }
+        let mut input = vec![b' '; 8191];
+        input.extend_from_slice(b"HTTPServer");
+        check(&m, &input);
 
         let mut seed = 42u32;
         let mut random = || {
