@@ -133,6 +133,8 @@ pub fn mask(text: &str, path: &str) -> String {
         let (from, to) = (from.min(b.len()), to.min(b.len()));
         // Text in a string over several lines belongs to the definition around it, unlike a comment below it.
         let string = matches!(c, b'"' | b'\'' | b'`') && memchr::memchr(b'\n', &b[from..to.max(from)]).is_some();
+        // Its closing mark may stand at the start of a line and must not look like code there.
+        let to = if string { resume.min(b.len()) } else { to };
         for x in &mut out[from..to.max(from)] {
             if *x != b'\n' {
                 *x = if string { STRING_LINE } else { b' ' };
@@ -338,7 +340,7 @@ mod tests {
         check("a.tsx", "<b>{x}</b> / <a href=\"/d\">", "<b>{x}</b> / <a href=\"  \">");
         check("a.cs", "\"\"\"\"\n \"\"\" }\n\"\"\"\" {", "\"\"\"\"\n      \n     {");
         check("a.cs", "x = @\"a\\\"; {", "x = @\"  \"; {");
-        check("a.cs", "$@\"}\n\"\"}\" {", "$@\" \n   \" {");
+        check("a.cs", "$@\"}\n\"\"}\" {", "$@\" \n     {");
     }
 
     #[test]

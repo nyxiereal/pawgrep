@@ -240,7 +240,8 @@ pub fn def_strength(line: &str, start: usize, end: usize, fam: Family) -> u8 {
         let used_as_type = TYPE_KEYWORDS.contains(&kw)
             && (after.starts_with(['*', '&', ')', ',', '>'])
                 || !after_ident.is_empty() && !AFTER_TYPE.contains(&after_ident));
-        if !used_as_type && !listed {
+        // `for record in log` in Python.
+        if !used_as_type && !listed && &line[start..end] != "in" {
             return if after.starts_with(';') && !matches!(kw, "class" | "struct" | "mod" | "record" | "object")
                 || after.starts_with(';') && fam == Family::TypeFirst
             {
@@ -498,6 +499,12 @@ pub fn body_within(lines: &[&str], start: usize, fam: Family, limit: usize) -> O
     if lines[start].trim_start().starts_with("#define") {
         return Some((start..lines.len()).find(|&i| !lines[i].trim_end().ends_with('\\')).unwrap_or(last));
     }
+    if fam == Family::Shell && lines[start].trim_end().ends_with('{') {
+        // Quotes nest in `"$(...)"`, so the brace level with the first line is the safer guide.
+        let at = indent(lines[start]);
+        return (start + 1..lines.len().min(start + limit))
+            .find(|&i| indent(lines[i]) == at && lines[i].trim_start().starts_with('}'));
+    }
     // Only a type can list more supertypes after a comma. Elsewhere it separates sibling items.
     let is_type = words(lines[start]).any(|w| TYPE_KEYWORDS.contains(&w) || matches!(w, "interface" | "object"));
     let mut open: Vec<u8> = Vec::new();
@@ -517,7 +524,8 @@ pub fn body_within(lines: &[&str], start: usize, fam: Family, limit: usize) -> O
                     // After a C++ signature these qualify it. Elsewhere they start the next declaration.
                     let qualifier = !matches!(w, "const" | "override" | "noexcept")
                         || fam == Family::TypeFirst && line.trim_end().ends_with(')');
-                    CONTINUES.contains(&w) && rest.starts_with(w) && qualifier
+                    // Mixins follow a type. Elsewhere `with` is a name or a call.
+                    CONTINUES.contains(&w) && rest.starts_with(w) && qualifier && (w != "with" || is_type)
                 })
         };
         for (i, &c) in line.as_bytes().iter().enumerate() {
@@ -551,22 +559,26 @@ pub fn body_within(lines: &[&str], start: usize, fam: Family, limit: usize) -> O
         // A string that goes on below: continue after its last line, which may also hold code.
         let mut string_end = n;
         for (i, l) in lines.iter().enumerate().skip(n + 1) {
-            if l.as_bytes().contains(&STRING_LINE) {
+            if l.as_bytes().first() == Some(&STRING_LINE) {
                 string_end = i;
+                // Code after the closing mark: the string is over, and the next one is not part of it.
+                if l.as_bytes().last() != Some(&STRING_LINE) {
+                    break;
+                }
             } else if !l.is_empty() {
                 break;
             }
         }
-        if string_end > n
-            && lines[n + 1..=string_end].iter().find(|l| !l.is_empty()).is_some_and(|l| l.as_bytes()[0] == STRING_LINE)
-        {
+        if string_end > n {
             resume = string_end;
             continue;
         }
         let starts_list = |w: &str| matches!(w, "extends" | "implements" | "throws" | "where" | "permits" | "with");
         let (code, last) = (line.trim_end(), words(line).next_back().unwrap_or(""));
-        let opens_list = starts_list(last) && code.ends_with(last);
-        let initialiser = fam == Family::TypeFirst && (line.contains(") :") || line.contains("):"));
+        let opens_list = starts_list(last) && code.ends_with(last)
+            || fam == Family::TypeFirst && (code.ends_with(") :") || code.ends_with("):"));
+        let initialiser = fam == Family::TypeFirst
+            && (line.contains(") :") || line.contains("):") || line.trim_start().starts_with(':'));
         lists = opens_list
             || code.ends_with(',') && (lists || initialiser || words(line).any(|w| matches!(w, "throws" | "where")));
         // `cond ?` hangs, and `Int?` is a finished type.
@@ -577,7 +589,7 @@ pub fn body_within(lines: &[&str], start: usize, fam: Family, limit: usize) -> O
             || line.trim_end().ends_with("->")
             || line.trim_end().ends_with("=>");
         // A finished value is not followed by its own block, and `with(x) {` in Kotlin is a call.
-        let bound = line.contains('=') && words(line).any(|w| matches!(w, "let" | "var" | "val" | "const"));
+        let bound = line.contains('=') && words(line).any(|w| matches!(w, "let" | "var" | "val" | "const" | "local"));
         let separate = bound && next.starts_with('{') && !line.contains("function")
             || next.starts_with("with") && !next.starts_with("with ");
         if hangs || !separate && carries_on(next) || next.starts_with("->") || next.starts_with("&&") {
@@ -1162,6 +1174,7 @@ mod tests {
             ("a.c", "    ORDER * sizeof( int ) );", "sizeof"),
             ("a.ps1", "function Get-FreePort([int]$port) {", "Get"),
             ("a.py", "x = 1  # def parse(", "parse"),
+            ("a.py", "for record in log:", "in"),
             ("a.rs", "fn outline(out: &mut String, lines: &[&str]) {", "String"),
             ("a.calx", "fn hotbar(network: mut Network, on: bool) {", "Network"),
             ("a.calx", "    network: mut Network,", "Network"),
@@ -1213,6 +1226,8 @@ mod tests {
             ("a.ts", "type State =\n  | { a: 1 }\n  /** Note. */\n  | { b: 1 }\n  | { c: 1 };\nfoo", 4),
             ("a.c", "int f(int x)\n// Note.\n{\n  a();\n}\nint g;", 4),
             ("a.kt", "val a = 1\n\n// Note.\nval b = 2", 0),
+            ("a.sh", "f() {\n  a \"$(b \"c\")\"\n}\ng() {\n}", 2),
+            ("a.sh", "local s=0\n{ a; }", 0),
             ("a.calx", "let x = f(1)\n\n// Note.\n{\n  a()\n}", 0),
             ("a.kt", "  val a: Boolean\n    // Note.\n    get() = b\n\n  val c = 1", 2),
             ("a.kt", "val x = 1\nwith(b) {\n  a()\n}", 0),
@@ -1221,6 +1236,11 @@ mod tests {
             ("a.kt", "val f = \"\"\"\n a\n\"\"\".trimIndent()\nval b = 1", 2),
             ("a.java", "static final String S = \"\"\"\n  a\n\n  b\n  \"\"\";\nint x;", 4),
             ("a.kt", "    var a: (() -> Unit)?\n    // Note.\n    var b: Int?\n\n", 0),
+            ("a.cc", "W::W(int x)\n    : a_(x),\n      b_(y)\n{\n    i();\n}\nint x;", 5),
+            ("a.cc", "W::W(int x) :\n    a_(x),\n    b_(y) {\n    i();\n}\nint x;", 4),
+            ("a.go", "const A = `a\nb`\n\nconst B = `c\nd`", 1),
+            ("a.ts", "const A = `a\n`;\n\nconst B = `c\nd`;", 1),
+            ("a.kt", "val x = 1\nwith = 3", 0),
             ("a.cc", "W::W(int x) : a_(x),\n    b_(y) {\n    i();\n}\nint x;", 3),
             ("a.calx", "const B: str = ##\"\n{ \"a\" }\n\"##\nconst C = 1", 2),
             ("a.go", "func f(d <-chan struct{}) interface{} {\n\treturn 1\n}\nx", 2),
