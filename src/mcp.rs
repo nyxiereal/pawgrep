@@ -6,7 +6,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 pub fn tools() -> Value {
-    let root = json!({"type": "string", "description": "Project directory, default cwd"});
+    let root = json!({"type": "string", "description": "Absolute path of the project. Pass it unless your cwd is the project."});
     let read_only = json!({"readOnlyHint": true, "openWorldHint": false});
     json!([
         {

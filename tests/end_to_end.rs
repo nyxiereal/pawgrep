@@ -281,7 +281,8 @@ fn owner_picks_the_right_method() {
     e.write("src/own.rs", "impl Drop for Open {\n    fn drop(&mut self) {\n        one()\n    }\n}\n\nimpl Drop for Slot<'_> {\n    fn drop(&mut self) {\n        two()\n    }\n}\n");
     assert!(e.ok(&["def", "Slot.drop"]).starts_with("src/own.rs:8-10\n"));
     assert!(e.ok(&["def", "Open::drop"]).starts_with("src/own.rs:2-4\n"));
-    assert!(e.ok(&["def", "Nobody.drop"]).starts_with("note: no drop inside Nobody"));
+    let out = e.ok(&["def", "Nobody.drop"]);
+    assert!(out.starts_with("no drop inside Nobody. Elsewhere: src/own.rs:") && !out.contains("fn drop"), "{out}");
 }
 
 #[test]
@@ -412,4 +413,15 @@ fn methods_beat_locals_and_macros() {
     e.write("b.c", "void destroy(int x)\n{\n  y();\n}\n");
     assert!(e.ok(&["def", "Hero.draw"]).starts_with("hero.ts:6-8"));
     assert!(e.ok(&["def", "destroy"]).starts_with("b.c:1-4"));
+}
+
+#[test]
+fn large_source_files_are_read() {
+    let e = Env::new();
+    let filler = "fn filler() { work(); }\n".repeat(150_000);
+    e.write("src/big.rs", &format!("{filler}fn needle_in_big_file() {{}}\n"));
+    e.write("big.json", &format!("[\n{}\"quokka\"]", "1,\n".repeat(600_000)));
+    assert!(e.ok(&["def", "needle_in_big_file"]).starts_with("src/big.rs:150001-150001"));
+    assert!(e.ok(&["needle_in_big_file"]).contains("src/big.rs:"));
+    assert_eq!(e.ok(&["quokka"]).trim(), "no matches");
 }

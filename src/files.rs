@@ -1,4 +1,5 @@
 //! Which files count as searchable text, and how to walk them.
+use crate::mask::{Family, family};
 use ignore::{DirEntry, WalkBuilder, WalkState};
 use std::fs::File;
 use std::io::Read;
@@ -7,7 +8,17 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-pub const MAX_FILE: u64 = 1 << 20;
+/// Large data files say little about a project, but some projects keep a whole subsystem in one large source file.
+const MAX_DATA: u64 = 1 << 20;
+const MAX_SOURCE: u64 = 16 << 20;
+/// Buffers above this size go back to the allocator, because the daemon has little memory.
+const KEEP_BUFFER: usize = 2 << 20;
+
+fn max_len(path: &Path) -> u64 {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let prose = [".md", ".mdx", ".rst"].iter().any(|e| name.ends_with(e));
+    if family(&name) == Family::Text && !prose { MAX_DATA } else { MAX_SOURCE }
+}
 
 const SKIP_DIRS: &[&str] = &["node_modules", "__pycache__"];
 const SKIP_FILES: &[&str] = &[
@@ -163,6 +174,10 @@ pub fn walk<T: Send>(
 /// Read a text file into `buf`. False for binaries, minified bundles, large and unreadable files.
 pub fn read_text(path: &Path, buf: &mut Vec<u8>) -> bool {
     buf.clear();
+    if buf.capacity() > KEEP_BUFFER {
+        *buf = Vec::new();
+    }
+    let max = max_len(path);
     // The file may have been swapped for a FIFO since the walk, and opening one would block forever.
     let open = || {
         use std::os::unix::fs::OpenOptionsExt;
@@ -170,12 +185,11 @@ pub fn read_text(path: &Path, buf: &mut Vec<u8>) -> bool {
     };
     let Ok(f) = open() else { return false };
     let Ok(meta) = f.metadata() else { return false };
-    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_FILE {
+    if !meta.is_file() || meta.len() == 0 || meta.len() > max {
         return false;
     }
     buf.reserve(meta.len() as usize + 1);
-    if f.take(MAX_FILE + 1).read_to_end(buf).is_err() || buf.len() as u64 > MAX_FILE || memchr::memchr(0, buf).is_some()
-    {
+    if f.take(max + 1).read_to_end(buf).is_err() || buf.len() as u64 > max || memchr::memchr(0, buf).is_some() {
         return false;
     }
     buf.len() < 20_000 || buf.len() / (memchr::memchr_iter(b'\n', buf).count() + 1) < 400

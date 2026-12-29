@@ -65,6 +65,8 @@ pawgrep index --drop ~/android   # delete
 
 The index lives in `~/.local/share/pawgrep` and records which files contain which words, and which names each file defines. pawgrep still reads the files themselves to rank and print results, so it never shows old text, but files added since the last refresh are missing. Trees under 20,000 files are always scanned live, even when an index exists.
 
+pawgrep skips source files over 16 MB and data files, such as JSON and XML, over 1 MB.
+
 ## Measurements
 
 These compare pawgrep 0.1.0 with zvec-grep 0.3.1 (Potion Code embeddings, hybrid search) on one desktop with a Ryzen CPU and an NVMe drive. The large tree is an Android 17 checkout.

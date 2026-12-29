@@ -808,12 +808,20 @@ pub fn definition(root: &Path, symbol: &str, deadline: Instant) -> Result<String
     let Some(best) = defs.first() else {
         return Ok(format!("{note}no definition of {name} found"));
     };
+    let rel = |p: &Path| p.strip_prefix(root).unwrap_or(p).to_string_lossy().into_owned();
     if let Some(o) = owner
         && !best.owned
     {
-        let _ = writeln!(note, "note: no {name} inside {o}, showing another one");
+        // The code of an unrelated type would only mislead, so just say where the name exists.
+        let _ = write!(note, "no {name} inside {o}. Elsewhere:");
+        for d in defs.iter().take(6) {
+            let _ = write!(note, " {}:{}", rel(&d.path), d.line + 1);
+        }
+        if defs.len() > 6 {
+            let _ = write!(note, " and {} more", defs.len() - 6);
+        }
+        return Ok(note);
     }
-    let rel = |p: &Path| p.strip_prefix(root).unwrap_or(p).to_string_lossy().into_owned();
     let mut buf = Vec::new();
     let changed = || format!("{} changed while it was being read, try again", rel(&best.path));
     if !read_text(&best.path, &mut buf) {
