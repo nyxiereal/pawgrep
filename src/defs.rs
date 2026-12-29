@@ -482,13 +482,6 @@ fn is_prototype(rest: &str) -> bool {
     false
 }
 
-/// Go lists constants, variables and types without repeating the keyword.
-fn in_go_block(lines: &[&str], at: usize) -> bool {
-    let word = |l: &str| ["const (", "var (", "type ("].iter().any(|k| l.starts_with(k));
-    lines[at].starts_with(['\t', ' '])
-        && lines[..at].iter().rev().find(|l| !l.is_empty() && !l.starts_with(['\t', ' '])).is_some_and(|l| word(l))
-}
-
 #[derive(Debug)]
 struct Def {
     path: PathBuf,
@@ -518,7 +511,13 @@ fn scan(path: &Path, rel: &str, buf: &[u8], symbol: &str, owner: Option<&str>, o
         base -= 10;
     }
     let imports = crate::search::import_lines(&lines);
+    let mut go_block = false;
     for (n, line) in lines.iter().enumerate() {
+        // Go lists constants, variables and types without repeating the keyword.
+        let indented = line.starts_with(['\t', ' ']);
+        if fam == Family::Go && !line.is_empty() && !indented {
+            go_block = ["const (", "var (", "type ("].iter().any(|k| line.starts_with(k));
+        }
         if line.len() > 2000 || imports[n] {
             continue;
         }
@@ -539,10 +538,10 @@ fn scan(path: &Path, rel: &str, buf: &[u8], symbol: &str, owner: Option<&str>, o
                     s = if opens_block(&masked[from..]) { VALUE } else { 0 };
                 }
                 if s == 0
-                    && fam == Family::Go
+                    && go_block
+                    && indented
                     && line[..at].trim().is_empty()
                     && !line[end..].starts_with(['.', '(', ':'])
-                    && in_go_block(&lines, n)
                 {
                     s = VALUE;
                 }
@@ -774,6 +773,17 @@ mod tests {
     fn strength(path: &str, line: &str, name: &str) -> u8 {
         let m = mask(line, path);
         find_words(&m, name).map(|at| def_strength(&m, at, at + name.len(), family(path))).max().unwrap_or(0)
+    }
+
+    #[test]
+    fn go_block_ends_before_a_long_slice() {
+        let text = format!("const (\n\tX = 42\n)\nvar data = []int{{\n{}}}\n", "\tX,\n".repeat(250_000));
+        let mut defs = Vec::new();
+        let start = Instant::now();
+        scan(Path::new("x.go"), "x.go", text.as_bytes(), "X", None, &mut defs);
+        assert!(start.elapsed() < std::time::Duration::from_secs(8));
+        assert_eq!(defs.len(), 1);
+        assert_eq!(defs[0].line, 1);
     }
 
     #[test]

@@ -61,7 +61,7 @@ pub fn mask(text: &str, path: &str) -> String {
             let e = line_end(b, i);
             (i, e, e)
         } else if slashes && c == b'/' && next == b'*' {
-            let e = find(b, i + 2, b"*/").map_or(b.len(), |e| e + 2);
+            let e = comment_end(b, i + 2, matches!(ext, "rs" | "kt" | "kts" | "swift"));
             (i, e, e)
         } else if hash && c == b'#' && (i == 0 || b[i - 1].is_ascii_whitespace()) {
             let e = line_end(b, i);
@@ -116,7 +116,28 @@ fn raw_hashes(b: &[u8], quote: usize) -> Option<usize> {
     (b[..quote - n].last() == Some(&b'r')).then_some(n)
 }
 
-/// Where a quoted string closes. One that does not close on its line ends there, which limits the damage of a stray quote.
+fn comment_end(b: &[u8], mut i: usize, nested: bool) -> usize {
+    let mut depth = 1;
+    while i + 1 < b.len() {
+        match (b[i], b[i + 1]) {
+            (b'/', b'*') if nested => depth += 1,
+            (b'*', b'/') => {
+                depth -= 1;
+                if depth == 0 {
+                    return i + 2;
+                }
+            }
+            _ => {
+                i += 1;
+                continue;
+            }
+        }
+        i += 2;
+    }
+    b.len()
+}
+
+/// Consume unterminated multiline literals through EOF so later lines never rescan the same suffix.
 fn string_end(b: &[u8], open: usize, multiline: bool) -> usize {
     let mut i = open + 1;
     while i < b.len() {
@@ -128,7 +149,7 @@ fn string_end(b: &[u8], open: usize, multiline: bool) -> usize {
         }
         i += 1;
     }
-    if multiline { line_end(b, open) } else { b.len() }
+    b.len()
 }
 
 /// Where a backtick string closes, stepping over `${...}` and any strings nested in it.
@@ -161,7 +182,7 @@ fn template_end(b: &[u8], open: usize, nested: bool) -> usize {
         }
         i += 1;
     }
-    line_end(b, open)
+    b.len()
 }
 
 #[cfg(test)]
@@ -183,6 +204,29 @@ mod tests {
         check("a.kt", "\"\"\"\n\"}\n\"\"\" }", "\"\"\"\n  \n    }");
         check("a.js", "it's {\n'x}'", "it'   \n'  '");
         check("a.md", "it's {", "it's {");
+    }
+
+    #[test]
+    fn unterminated_multiline_literals_scan_once() {
+        for (path, text) in [("a.ts", "`${\n".repeat(240_000)), ("a.rs", "\\\"\n".repeat(320_000))] {
+            let start = std::time::Instant::now();
+            let masked = mask(&text, path);
+            assert!(start.elapsed() < std::time::Duration::from_secs(5), "{path}");
+            assert!(masked.lines().skip(1).all(|line| line.trim().is_empty()));
+        }
+    }
+
+    #[test]
+    fn nested_comments_hide_definitions_only_in_languages_that_support_them() {
+        let text = "/* a /* b */ fn greet() {} */ fn visible() {}";
+        for path in ["a.rs", "a.kt", "a.kts", "a.swift"] {
+            let start = std::time::Instant::now();
+            assert_eq!(mask(text, path).trim(), "fn visible() {}");
+            let deep = format!("{}{}ok", "/*".repeat(200_000), "*/".repeat(200_000));
+            assert_eq!(mask(&deep, path).trim(), "ok");
+            assert!(start.elapsed() < std::time::Duration::from_secs(5));
+        }
+        assert_eq!(mask(text, "a.c").trim(), "fn greet() {} */ fn visible() {}");
     }
 
     #[test]
