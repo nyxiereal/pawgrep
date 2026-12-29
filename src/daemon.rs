@@ -15,13 +15,13 @@ const MAX_REQUEST: u64 = 64 << 10;
 /// Searches running at once. Others wait, so parallel agents cannot multiply CPU and memory use.
 const SLOTS: usize = 2;
 
-/// Identifies this build, so a daemon from before an upgrade can step aside.
-fn build_id() -> &'static str {
-    static ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    ID.get_or_init(|| {
+/// When this binary was installed, in nanoseconds. A newer client makes an older daemon step aside.
+/// Read once at startup, because an upgrade replaces the file while old processes still run.
+pub fn build_time() -> u64 {
+    static TIME: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *TIME.get_or_init(|| {
         let made = std::env::current_exe().and_then(|e| e.metadata()).and_then(|m| m.modified()).ok();
-        let nanos = made.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
-        format!("{}-{nanos}", env!("CARGO_PKG_VERSION"))
+        made.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos() as u64)
     })
 }
 
@@ -105,7 +105,7 @@ fn answer(shared: &Shared, stream: &UnixStream) -> io::Result<()> {
     BufReader::new(stream.take(MAX_REQUEST)).read_line(&mut line)?;
     let result = match serde_json::from_str::<Value>(&line) {
         // The request goes back unanswered and the caller retries against the new binary.
-        Ok(req) if shared.activated && req["build"].as_str().is_some_and(|b| b != build_id()) => {
+        Ok(req) if shared.activated && req["build"].as_u64().is_some_and(|b| b > build_time()) => {
             let mut w = stream;
             w.write_all(b"{\"stale\":true}\n")?;
             shared.lock().retiring = true;
@@ -154,7 +154,7 @@ fn listener() -> io::Result<(UnixListener, bool)> {
 }
 
 pub fn serve() -> io::Result<()> {
-    build_id();
+    build_time();
     let (listener, activated) = listener()?;
     let shared = Arc::new(Shared { activated, ..Shared::default() });
     shared.lock().last = Some(Instant::now());
@@ -195,7 +195,7 @@ pub fn call(tool: &str, args: &Value, cwd: &Path) -> Result<String, String> {
     let Ok(stream) = UnixStream::connect(socket_path()) else { return run(tool, args, cwd) };
     let ask = || -> io::Result<Value> {
         stream.set_read_timeout(Some(Duration::from_secs(90)))?;
-        let req = json!({"tool": tool, "args": args, "cwd": cwd, "build": build_id()});
+        let req = json!({"tool": tool, "args": args, "cwd": cwd, "build": build_time()});
         (&stream).write_all(format!("{req}\n").as_bytes())?;
         let mut line = String::new();
         BufReader::new(&stream).read_line(&mut line)?;

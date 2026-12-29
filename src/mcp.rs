@@ -61,6 +61,7 @@ pub fn handle(msg: &Value, cwd: &Path) -> Option<Value> {
 }
 
 pub fn serve() -> io::Result<()> {
+    daemon::build_time();
     let cwd = Arc::new(std::env::current_dir()?);
     let out = Arc::new(Mutex::new(io::stdout()));
     let mut calls: Vec<std::thread::JoinHandle<()>> = Vec::new();
