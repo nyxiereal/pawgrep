@@ -57,6 +57,7 @@ pub fn mask(text: &str, path: &str) -> String {
     let slash_quotes = slashes && !hash && !matches!(fam, Family::Script | Family::Go);
     let b = text.as_bytes();
     let mut out = b.to_vec();
+    let mut regex = RegexScan::default();
     let mut i = 0;
     while i < b.len() {
         // Most source bytes cannot start a string or comment.
@@ -74,8 +75,8 @@ pub fn mask(text: &str, path: &str) -> String {
         } else if slashes && c == b'/' && next == b'*' {
             let e = comment_end(b, i + 2, matches!(ext, "rs" | "kt" | "kts" | "swift"));
             (i, e, e)
-        } else if fam == Family::Script && c == b'/' && regex_starts(b, i) {
-            let e = regex_end(b, i);
+        } else if fam == Family::Script && c == b'/' && regex_starts(b, i, &mut regex) {
+            let e = regex_end(b, i, &mut regex);
             e.map_or((i, i, i + 1), |e| (i + 1, e, e + 1))
         } else if c == b'"' && ext == "cs" && verbatim(b, i) {
             let e = verbatim_end(b, i);
@@ -85,7 +86,7 @@ pub fn mask(text: &str, path: &str) -> String {
             (i, e, e)
         } else if templates && (c == b'"' || c == b'\'' && ext == "dart") {
             let width = quote_width(b, i);
-            let e = template_end(b, i, width);
+            let e = template_end(b, i, width, fam == Family::Kotlin, &mut regex);
             (i + width, if width == 3 { e + 3 } else { e }, e + width)
         } else if ext == "cs" && b[i..].starts_with(b"\"\"\"") {
             // A C# raw string closes with as many quotes as it opens with.
@@ -93,7 +94,11 @@ pub fn mask(text: &str, path: &str) -> String {
             let e = find(b, i + width, &b[i..i + width]).map_or(b.len(), |e| e + width);
             (i + width, e, e)
         } else if triple && quote && next == c && b.get(i + 2) == Some(&c) {
-            let e = find(b, i + 3, &[c; 3]).unwrap_or(b.len());
+            let mut e = find(b, i + 3, &[c; 3]).unwrap_or(b.len());
+            // A Java text block may end with an escaped quote just before the delimiter.
+            while ext == "java" && e < b.len() && b[..e].iter().rev().take_while(|&&q| q == b'\\').count() % 2 == 1 {
+                e = find(b, e + 1, &[c; 3]).unwrap_or(b.len());
+            }
             // The closing quotes may sit left of the code, so they must not look like the end of a block.
             (i + 3, (e + 3).min(b.len()), (e + 3).min(b.len()))
         } else if c == b'"' && matches!(ext, "rs" | "calx") && raw_hashes(b, i, ext == "calx").is_some() {
@@ -115,7 +120,7 @@ pub fn mask(text: &str, path: &str) -> String {
             let e = if fam == Family::Go {
                 memchr::memchr(c, &b[i + 1..]).map_or(b.len(), |at| i + 1 + at)
             } else {
-                template_end(b, i, 1)
+                template_end(b, i, 1, false, &mut regex)
             };
             (i + 1, e, e + 1)
         } else if c == b'\'' {
@@ -145,15 +150,26 @@ pub fn mask(text: &str, path: &str) -> String {
     String::from_utf8(out).unwrap_or_else(|_| text.to_string())
 }
 
+#[derive(Default)]
+struct RegexScan {
+    checked: usize,
+    markup: bool,
+    failed_until: usize,
+}
+
 /// True when a slash at `i` starts a regular expression and does not divide.
-fn regex_starts(b: &[u8], i: usize) -> bool {
+fn regex_starts(b: &[u8], i: usize, scan: &mut RegexScan) -> bool {
     let before = b[..i].trim_ascii_end();
     let Some(&last) = before.last() else { return true };
     // In markup, a slash after a tag is text. After `=>` it is not.
     if last == b'>' && !before.ends_with(b"=>") {
-        let line = &before[memchr::memrchr(b'\n', before).map_or(0, |n| n + 1)..];
-        let tag = memchr::memrchr(b'<', line).and_then(|n| line.get(n + 1));
-        return !tag.is_some_and(|c| c.is_ascii_alphabetic() || matches!(c, b'/' | b'>'));
+        // Slashes arrive in order, even inside template expressions.
+        if let Some(n) = memchr::memrchr2(b'\n', b'<', &before[scan.checked..]) {
+            let at = scan.checked + n;
+            scan.markup = before[at] == b'<' && matches!(before[at + 1], b'a'..=b'z' | b'A'..=b'Z' | b'/' | b'>');
+        }
+        scan.checked = before.len();
+        return !scan.markup;
     }
     if b"(,=[!&|?:;{}+-*%~^<>".contains(&last) {
         // `</div>` and `<br/>` are markup.
@@ -165,12 +181,14 @@ fn regex_starts(b: &[u8], i: usize) -> bool {
 }
 
 /// The slash that closes a regular expression on the same line.
-fn regex_end(b: &[u8], open: usize) -> Option<usize> {
+fn regex_end(b: &[u8], open: usize, scan: &mut RegexScan) -> Option<usize> {
     let mut class = false;
     let mut i = open + 1;
     while i < b.len() && b[i] != b'\n' {
         match b[i] {
             b'\\' => i += 1,
+            // Either bracket restores the same class state as the earlier failed scan.
+            b'[' | b']' if i < scan.failed_until => return None,
             b'[' => class = true,
             b']' => class = false,
             b'/' if !class => return Some(i),
@@ -178,6 +196,7 @@ fn regex_end(b: &[u8], open: usize) -> Option<usize> {
         }
         i += 1;
     }
+    scan.failed_until = i;
     None
 }
 
@@ -204,7 +223,7 @@ fn line_end(b: &[u8], i: usize) -> usize {
 }
 
 fn find(b: &[u8], from: usize, what: &[u8]) -> Option<usize> {
-    b.get(from..)?.windows(what.len()).position(|w| w == what).map(|n| from + n)
+    memchr::memmem::find(b.get(from..)?, what).map(|n| from + n)
 }
 
 /// How many `#` a raw string opens with. Calx leaves out the `r` of Rust.
@@ -257,7 +276,7 @@ fn quote_width(b: &[u8], i: usize) -> usize {
 }
 
 /// Track nested templates iteratively so deeply nested input cannot overflow the call stack.
-fn template_end(b: &[u8], open: usize, mut width: usize) -> usize {
+fn template_end(b: &[u8], open: usize, mut width: usize, kotlin: bool, regex: &mut RegexScan) -> usize {
     let quote = b[open];
     // Each expression remembers the enclosing delimiter width and its own brace depth.
     let mut expressions = Vec::new();
@@ -273,6 +292,12 @@ fn template_end(b: &[u8], open: usize, mut width: usize) -> usize {
                 i += 2;
             } else if c == quote && (width == 1 || quote_width(b, i) == 3) || c == b'\n' && width == 1 && quote != b'`'
             {
+                // Kotlin keeps extra quotes before the closing triple as part of the string.
+                if width == 3 && kotlin {
+                    while b.get(i + 3) == Some(&quote) {
+                        i += 1;
+                    }
+                }
                 if expressions.is_empty() {
                     return i;
                 }
@@ -300,7 +325,7 @@ fn template_end(b: &[u8], open: usize, mut width: usize) -> usize {
                     i = comment_end(b, i + 2, quote != b'`');
                     continue;
                 }
-                b'/' if quote == b'`' && regex_starts(b, i) => i = regex_end(b, i).unwrap_or(i),
+                b'/' if quote == b'`' && regex_starts(b, i, regex) => i = regex_end(b, i, regex).unwrap_or(i),
                 _ => {}
             }
             i += 1;
@@ -341,6 +366,29 @@ mod tests {
         check("a.cs", "\"\"\"\"\n \"\"\" }\n\"\"\"\" {", "\"\"\"\"\n      \n     {");
         check("a.cs", "x = @\"a\\\"; {", "x = @\"  \"; {");
         check("a.cs", "$@\"}\n\"\"}\" {", "$@\" \n     {");
+    }
+
+    #[test]
+    fn shorter_runs_of_quotes_do_not_end_a_raw_string() {
+        let quotes = "\"".repeat(32_768);
+        let text = format!("{quotes}a{}b{quotes} after", &quotes[1..]);
+        assert_eq!(mask(&text, "x.cs"), format!("{quotes}{} after", " ".repeat(2 * quotes.len() + 1)));
+    }
+
+    #[test]
+    fn slashes_after_markup_and_unclosed_regexes() {
+        check("x.ts", "<b> / > / > /\nx > /z/ > /x/", "<b> / > / > /\nx > / / > / /");
+        check("x.ts", "=/[=/x/=/[=/y/", "=/[=/ /=/[=/ /");
+        check("x.ts", "=/[=/[=/[\n=/[a]/", "=/[=/[=/[\n=/   /");
+        let text = "/[=".repeat(100_000);
+        check("x.ts", &text, &text);
+    }
+
+    #[test]
+    fn quotes_before_triple_delimiters_keep_the_rest_of_the_line() {
+        for (path, text) in [("a.kt", r#"Regex("""capture"""").find(s)"#), ("A.java", "@Note(\"\"\"\nend\\\"\"\"\")")] {
+            assert!(mask(text, path).ends_with(')'), "{path}: {text}");
+        }
     }
 
     #[test]

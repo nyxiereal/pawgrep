@@ -3,6 +3,7 @@ use crate::files::{self, read_text};
 use crate::index::Index;
 use crate::mask::{Family, STRING_LINE, family, mask};
 use crate::text::is_word;
+use memchr::memmem::Finder;
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -239,7 +240,9 @@ pub fn def_strength(line: &str, start: usize, end: usize, fam: Family) -> u8 {
         let listed = kw == "type" && (after.is_empty() || after.starts_with([',', '}']) || after_ident == "as");
         let used_as_type = TYPE_KEYWORDS.contains(&kw)
             && (after.starts_with(['*', '&', ')', ',', '>'])
-                || !after_ident.is_empty() && !AFTER_TYPE.contains(&after_ident));
+                || !after_ident.is_empty()
+                    && !AFTER_TYPE.contains(&after_ident)
+                    && !(fam == Family::Kotlin && after_ident == "actual"));
         // `for record in log` in Python.
         if !used_as_type && !listed && &line[start..end] != "in" {
             return if after.starts_with(';') && !matches!(kw, "class" | "struct" | "mod" | "record" | "object")
@@ -258,7 +261,9 @@ pub fn def_strength(line: &str, start: usize, end: usize, fam: Family) -> u8 {
 
     let width = pre[..pre.len() - trimmed.len()].bytes().map(|b| if b == b'\t' { 4 } else { 1 }).sum::<usize>();
     let shallow = |s: u8| if width <= 4 { s } else { LOCAL.min(s) };
-    let bound = last_word(trimmed, |w| BINDINGS.contains(&w));
+    let bound = last_word(trimmed, |w| {
+        BINDINGS.contains(&w) || fam == Family::TypeFirst && matches!(w, "public" | "private" | "protected")
+    });
     // `&mut T` and `x: mut T` pass something mutable, and only `let mut x` binds it.
     let binds = |&(at, w): &(usize, &str)| {
         let before = trimmed[..at].trim_end();
@@ -278,8 +283,12 @@ pub fn def_strength(line: &str, start: usize, end: usize, fam: Family) -> u8 {
                 && gap.trim_end().ends_with('.')
                 && !gap.contains(['=', '(', ':'])
                 && !words(gap).any(|w| w == "by");
-        let typed = fam == Family::Go || after_ident.is_empty() || after_ident == "by";
+        let typed = fam == Family::Go
+            || after_ident.is_empty()
+            || after_ident == "by"
+            || fam == Family::Kotlin && after.starts_with("get(");
         if direct
+            && BINDINGS.contains(&w)
             && gap.starts_with([' ', '\t'])
             && typed
             && (!after.is_empty() || fam == Family::Kotlin)
@@ -289,11 +298,12 @@ pub fn def_strength(line: &str, start: usize, end: usize, fam: Family) -> u8 {
         }
         // `public static final String NAME = ...`
         let plain =
-            gap.chars().all(|c| is_ident(c) || " \t*&<>,[]".contains(c)) && gap.ends_with([' ', '\t', '*', '&']);
+            gap.chars().all(|c| is_ident(c) || " \t*&<>,[]?.@".contains(c)) && gap.ends_with([' ', '\t', '*', '&']);
         if fam == Family::TypeFirst
             && plain
             && !gap.trim().is_empty()
-            && after.starts_with(['=', ';', '['])
+            && (after.starts_with(['=', ';'])
+                || after.starts_with('[') && BINDINGS.contains(&w) && !gap.contains(['?', '.', '@']))
             && !after.starts_with("==")
         {
             return shallow(VALUE);
@@ -312,12 +322,13 @@ pub fn def_strength(line: &str, start: usize, end: usize, fam: Family) -> u8 {
                 let product = [" * ", " & ", " && "].iter().any(|op| trimmed.contains(op))
                     && !after.trim_end().ends_with('{')
                     && !words(trimmed).next().is_some_and(|w| C_TYPE_WORDS.contains(&w));
+                let generic = trimmed.contains('<') && trimmed.contains('>');
                 let expression = argument
                     || indented && product
                     || CONTROL.contains(&&line[start..end])
                     || trimmed.starts_with(|c: char| c.is_ascii_digit())
                     || trimmed.starts_with("&&")
-                    || trimmed.contains(" ? ");
+                    || trimmed.contains(" ? ") && !trimmed.contains(" ? extends ");
                 let named = trimmed.trim_end().ends_with('~') || words(trimmed).next().is_some();
                 let typed = named
                     && !expression
@@ -325,13 +336,18 @@ pub fn def_strength(line: &str, start: usize, end: usize, fam: Family) -> u8 {
                     && trimmed.chars().all(|c| is_ident(c) || " \t_*&:<>,[]~@?.".contains(c))
                     // A lone colon introduces a supertype or an annotation, not a return type.
                     && !trimmed.replace("::", "").contains(':')
-                    && !words(trimmed).any(|w| NOT_TYPES.contains(&w));
+                    // A Java type parameter or wildcard can have an upper bound.
+                    && !words(trimmed).any(|w| NOT_TYPES.contains(&w) && !(w == "extends" && generic));
                 // The return type of a C function may stand alone on the line above.
                 let alone = pre.is_empty() && !after.trim_end().ends_with([';', ',']);
                 if typed || alone {
                     // A constructor repeats the name of its type, and the type is the better answer.
+                    let modifiers = trimmed
+                        .find('<')
+                        .filter(|&i| skip_generics(&trimmed[i..]).is_empty())
+                        .map_or(trimmed, |i| &trimmed[..i]);
                     let constructor = trimmed.trim_end().ends_with('~')
-                        || words(trimmed).all(|w| CONSTRUCTOR_WORDS.contains(&w))
+                        || words(modifiers).all(|w| CONSTRUCTOR_WORDS.contains(&w))
                         || trimmed.ends_with("::") && words(trimmed).next_back() == line.get(start..end);
                     return if after.trim_end().ends_with(';') {
                         PROTOTYPE
@@ -441,6 +457,8 @@ pub fn defined_name(line: &str, fam: Family) -> Option<(usize, usize)> {
 /// True for a line that ends a signature or starts its block, such as `) {`, `}) {` or `{`.
 fn is_tail(code: &str) -> bool {
     code.starts_with([')', '{', ']']) || code.starts_with("})") || code.starts_with("}:")
+        // A constructor argument can end with a chained call, as in `}.array()) {`.
+        || code.starts_with("}.") && code.matches(')').count() > code.matches('(').count()
 }
 
 /// Lines whose blocks contain `at`, from the inside out. `lines` must be masked.
@@ -477,10 +495,11 @@ pub fn enclosing(lines: &[&str], at: usize, fam: Family) -> Option<usize> {
 }
 
 fn find_words<'a>(hay: &'a str, word: &'a str) -> impl Iterator<Item = usize> + 'a {
-    let b = hay.as_bytes();
-    hay.match_indices(word)
-        .map(|(i, _)| i)
-        .filter(move |&i| (i == 0 || !is_word(b[i - 1])) && b.get(i + word.len()).is_none_or(|&c| !is_word(c)))
+    hay.match_indices(word).map(|(i, _)| i).filter(move |&i| whole_word(hay.as_bytes(), i, word.len()))
+}
+
+fn whole_word(b: &[u8], i: usize, len: usize) -> bool {
+    (i == 0 || !is_word(b[i - 1])) && b.get(i + len).is_none_or(|&c| !is_word(c))
 }
 
 fn indent(line: &str) -> usize {
@@ -520,6 +539,7 @@ pub fn body_within(lines: &[&str], start: usize, fam: Family, limit: usize) -> O
         let next = lines[n + 1..].iter().take(32).map(|l| l.trim_start()).find(|l| !l.is_empty()).unwrap_or("");
         let carries_on = |rest: &str| {
             rest.starts_with(['{', '.', '=', '?', ',', '|', '&', '[', '>', ':'])
+                || is_type && rest.starts_with("permits ")
                 || words(rest).next().is_some_and(|w| {
                     // After a C++ signature these qualify it. Elsewhere they start the next declaration.
                     let qualifier = !matches!(w, "const" | "override" | "noexcept")
@@ -610,6 +630,11 @@ fn indented_end(lines: &[&str], start: usize) -> usize {
         if l.trim().is_empty() {
             continue;
         }
+        // A multiline string can close at column zero with a comma or parenthesis after it.
+        if l.as_bytes().first() == Some(&STRING_LINE) {
+            end = i;
+            continue;
+        }
         // A closing bracket at the starting indent ends the signature, not the body.
         if indent(l) < base || indent(l) == base && !l.trim_start().starts_with([')', ']']) {
             break;
@@ -660,6 +685,32 @@ fn is_prototype(rest: &str) -> bool {
     false
 }
 
+/// Only direct entries of an enum count, never names in their constructor arguments.
+fn enum_entry(lines: &[&str], n: usize, at: usize, end: usize) -> bool {
+    let line = lines[n];
+    let after = line[end..].trim_start();
+    if !after.is_empty() && !after.starts_with([',', ';', '(', '{', '}']) {
+        return false;
+    }
+    let before = &line[..at];
+    let (header, entries) = if let Some((head, entries)) = before.split_once('{') {
+        (head, entries)
+    } else {
+        if !before.trim().is_empty() && !before.trim_end().ends_with(',') {
+            return false;
+        }
+        let Some(parent) = ancestors(lines, n).next() else { return false };
+        let head = lines[parent].trim_end();
+        if head.contains('{') && !head.ends_with('{') {
+            return false;
+        }
+        (head, before)
+    };
+    header.contains("enum class ")
+        && entries.split(',').all(|e| e.trim().chars().all(is_ident))
+        && (entries.trim().is_empty() || entries.trim_end().ends_with(','))
+}
+
 #[derive(Debug)]
 struct Def {
     path: PathBuf,
@@ -669,15 +720,27 @@ struct Def {
     owned: bool,
 }
 
-fn scan(path: &Path, rel: &str, buf: &[u8], symbol: &str, owner: Option<&str>, out: &mut Vec<Def>) {
-    // Lossy conversion can introduce a replacement character, but no other symbol bytes.
-    let finder = memchr::memmem::Finder::new(symbol);
-    if !symbol.contains('\u{fffd}') && finder.find(buf).is_none() {
+fn scan(
+    path: &Path,
+    rel: &str,
+    buf: &[u8],
+    symbol: &str,
+    finder: &Finder<'_>,
+    owner: Option<&str>,
+    out: &mut Vec<Def>,
+) {
+    // Masking leaves words intact or hides them entirely. Only lossy UTF-8 can introduce a new word.
+    if !symbol.contains('\u{fffd}') && !finder.find_iter(buf).any(|i| whole_word(buf, i, symbol.len())) {
         return;
     }
     let text = crate::text::source(buf);
     let fam = family(rel);
     let masked = mask(&text, rel);
+    let mut hits =
+        finder.find_iter(masked.as_bytes()).filter(|&i| whole_word(masked.as_bytes(), i, symbol.len())).peekable();
+    if hits.peek().is_none() {
+        return;
+    }
     let lines: Vec<&str> = masked.lines().collect();
     let stem = path.file_stem().unwrap_or_default().to_string_lossy();
     let mut base = 0;
@@ -728,37 +791,41 @@ fn scan(path: &Path, rel: &str, buf: &[u8], symbol: &str, owner: Option<&str>, o
         if fam == Family::Go && !line.is_empty() && !indented {
             go_block = ["const (", "var (", "type ("].iter().any(|k| line.starts_with(k));
         }
-        if line.len() > 2000 || imports[n] || finder.find(line.as_bytes()).is_none() {
-            continue;
+        let offset = line.as_ptr() as usize - masked.as_ptr() as usize;
+        let mut best = None;
+        let mut used = 0;
+        // Drain even skipped lines so the next hit always belongs to this line or a later one.
+        while let Some(hit) = hits.next_if(|&i| i < offset + line.len()) {
+            if line.len() > 2000 || imports[n] || used == MAX_USES_PER_LINE {
+                continue;
+            }
+            used += 1;
+            let at = hit - offset;
+            let end = at + symbol.len();
+            let mut s = def_strength(line, at, end, fam);
+            if s >= VALUE && is_prototype(&masked[offset + end..]) {
+                s = PROTOTYPE;
+            }
+            if s == 0 && fam == Family::Script && at > 0 && line[..at].trim().is_empty() && line[end..].trim() == "(" {
+                let from = offset + end;
+                s = if opens_block(&masked[from..]) && !SCRIPT_CONTROL.contains(&symbol) { SCOPE } else { 0 };
+            }
+            if s == 0 && fam == Family::Kotlin && enum_entry(&lines, n, at, end) {
+                s = VALUE;
+            }
+            if s == 0
+                && go_block
+                && indented
+                && line[..at].trim().is_empty()
+                && !line[end..].starts_with(['.', '(', ':'])
+            {
+                s = VALUE;
+            }
+            if best.is_none_or(|(strength, _)| s >= strength) {
+                best = Some((s, at));
+            }
         }
-        let best = find_words(line, symbol)
-            .take(MAX_USES_PER_LINE)
-            .map(|at| {
-                let end = at + symbol.len();
-                let mut s = def_strength(line, at, end, fam);
-                if s >= VALUE && is_prototype(&masked[line.as_ptr() as usize - masked.as_ptr() as usize + end..]) {
-                    s = PROTOTYPE;
-                }
-                if s == 0
-                    && fam == Family::Script
-                    && at > 0
-                    && line[..at].trim().is_empty()
-                    && line[end..].trim() == "("
-                {
-                    let from = line.as_ptr() as usize - masked.as_ptr() as usize + end;
-                    s = if opens_block(&masked[from..]) && !SCRIPT_CONTROL.contains(&symbol) { SCOPE } else { 0 };
-                }
-                if s == 0
-                    && go_block
-                    && indented
-                    && line[..at].trim().is_empty()
-                    && !line[end..].starts_with(['.', '(', ':'])
-                {
-                    s = VALUE;
-                }
-                (s, at)
-            })
-            .max_by_key(|m| m.0);
+
         let Some((strength @ 1.., at)) = best else { continue };
         let owned = owner.is_none_or(|o| owners > 0 || find_words(&line[..at], o).next().is_some());
         // A module or file can be the owner too, as in `config.load`.
@@ -890,10 +957,11 @@ pub fn definition(root: &Path, symbol: &str, deadline: Instant) -> Result<String
         return Err("symbol must be one identifier, such as `parse` or `Parser.parse`".into());
     }
     let mut note = String::new();
+    let finder = Finder::new(name);
     let visit = |(buf, defs): &mut (Vec<u8>, Vec<Def>), path: &Path| {
         if read_text(path, buf) {
             let rel = path.strip_prefix(root).unwrap_or(path).to_string_lossy();
-            scan(path, &rel, buf, name, owner, defs);
+            scan(path, &rel, buf, name, &finder, owner, defs);
         }
     };
     let new = || (Vec::new(), Vec::new());
@@ -1073,14 +1141,65 @@ mod tests {
     }
 
     #[test]
+    fn prefilter_keeps_complete_words_and_lossy_names() {
+        for (src, name) in [
+            (b"fn preparse() {}\nfn parse_more() {}\nfn parse() {}".as_slice(), "parse"),
+            (b"fn bad_\xff() {}", "bad_�"),
+        ] {
+            let mut defs = Vec::new();
+            scan(Path::new("x.rs"), "x.rs", src, name, &Finder::new(name), None, &mut defs);
+            assert_eq!(defs.len(), 1);
+            assert_eq!(defs[0].line, src.split(|&b| b == b'\n').count() - 1);
+        }
+    }
+
+    #[test]
+    fn matches_stay_on_their_lines_after_skipped_hits() {
+        let text = format!("use api::run;\r\n{}\r\n{}\r\n\r\nfn run() {{}}", "run ".repeat(600), "run(); ".repeat(30));
+        let mut defs = Vec::new();
+        scan(Path::new("x.rs"), "x.rs", text.as_bytes(), "run", &Finder::new("run"), None, &mut defs);
+        assert_eq!(defs.len(), 1);
+        assert_eq!(defs[0].line, 4);
+    }
+
+    #[test]
+    fn kotlin_enum_entries_exclude_arguments_and_method_bodies() {
+        let text = "enum class A { One, Two }\nenum class B(val id: Int) {\n    Three(ID),\n    Four(4);\n    fun five() {\n        call()\n    }\n}\nenum class C(val id: Int) { Five(\n    ARG\n) }";
+        for (name, want) in
+            [("Two", Some(0)), ("Three", Some(2)), ("Four", Some(3)), ("ID", None), ("call", None), ("ARG", None)]
+        {
+            let mut defs = Vec::new();
+            scan(Path::new("x.kt"), "x.kt", text.as_bytes(), name, &Finder::new(name), None, &mut defs);
+            assert_eq!(defs.first().map(|d| d.line), want, "{name}");
+        }
+    }
+
+    #[test]
+    fn chained_constructor_arguments_keep_the_owner() {
+        let text = "class A(\n    val x: Int\n) : Base(build {\n    add(x)\n}.array()) {\n    fun run() {}\n}";
+        let lines: Vec<_> = text.lines().collect();
+        assert_eq!(ancestors(&lines, 5).next(), Some(0));
+        let mut defs = Vec::new();
+        scan(Path::new("x.kt"), "x.kt", text.as_bytes(), "run", &Finder::new("run"), Some("A"), &mut defs);
+        assert!(defs[0].owned);
+        assert!(!is_tail("}.map() {"));
+    }
+
+    #[test]
     fn go_block_ends_before_a_long_slice() {
         let text = format!("const (\n\tX = 42\n)\nvar data = []int{{\n{}}}\n", "\tX,\n".repeat(250_000));
         let mut defs = Vec::new();
         let start = Instant::now();
-        scan(Path::new("x.go"), "x.go", text.as_bytes(), "X", None, &mut defs);
+        scan(Path::new("x.go"), "x.go", text.as_bytes(), "X", &Finder::new("X"), None, &mut defs);
         assert!(start.elapsed() < std::time::Duration::from_secs(8));
         assert_eq!(defs.len(), 1);
         assert_eq!(defs[0].line, 1);
+    }
+
+    #[test]
+    fn generic_constructors_rank_below_the_class() {
+        assert_eq!(strength("A.java", "    public <T extends View> A(T t) {", "A"), VALUE);
+        assert_eq!(strength("A.java", "    public <T extends View> List<T> views() {", "views"), SCOPE);
     }
 
     #[test]
@@ -1099,6 +1218,12 @@ mod tests {
             ("a.kt", "    private val cache: Map<String, Int> = mapOf()", "cache"),
             ("a.kt", "val Context.store by lazy {", "store"),
             ("a.kt", "  val afkTimeout", "afkTimeout"),
+            ("a.kt", "  val cache get() = backing", "cache"),
+            ("a.kt", "actual class Player actual constructor(", "Player"),
+            ("A.java", "    private volatile Context context;", "context"),
+            ("A.java", "    public List<? extends View> views = null;", "views"),
+            ("A.java", "    public <T extends View> T find(int id) {", "find"),
+            ("A.java", "    public Map<K, ? extends View> map() {", "map"),
             ("a.ts", "export default function App() {", "App"),
             ("a.ts", "const useThing = () => {", "useThing"),
             ("a.ts", "  async load<T>(id: string): Promise<T> {", "load"),
@@ -1160,6 +1285,10 @@ mod tests {
             ("A.java", "public class A implements Parcelable {", "Parcelable"),
             ("A.java", "class A extends Base {", "Base"),
             ("A.java", "    private final Context context;", "Context"),
+            ("A.java", "    public abstract byte[] digest();", "byte"),
+            ("A.java", "    public Map<String, byte[]> cookies() {", "byte"),
+            ("A.java", "    private Context context;", "Context"),
+            ("a.c", "struct Name actual;", "Name"),
             ("A.java", "    private static List<Integer> ids(String a) {", "List"),
             ("A.java", "    public static final String TAG = \"x\";", "String"),
             ("a.c", "struct foo *bar(int x)", "foo"),
@@ -1201,11 +1330,13 @@ mod tests {
             ("a.py", "def a():\n    x = 1\n\n    return x\n\ndef b():", 3),
             ("a.py", "def a(x={}, y='}'):\n    s = \"\"\"\ncol0\n\"\"\"\n    return s\nb = 1", 4),
             ("a.py", "def a(\n    x,\n):\n    return x\nb = 1", 3),
+            ("a.py", "    def a(self):\n        emit(\"\"\"body\ntext\n\"\"\")\n        return 1\n    def b(self):", 4),
             ("a.rb", "def a\n  1\nend\ndef b", 2),
             ("a.c", "int a(int x,\n      int y)\n{\n  return 1; /* } */\n}\nint b;", 4),
             ("a.kt", "val a = 1\nval b = 2", 0),
             ("a.kt", "class A(\n    val x: Int,\n) : B(),\n    C,\n    D {\n  x\n}\ny", 6),
             ("a.java", "class A implements B,\n    C {\n  x;\n}\ny", 3),
+            ("a.java", "sealed class A extends B\n    permits C {\n  int x;\n}\ny", 3),
             ("a.java", "class A extends X implements\n    B,\n    C\n{\n  x;\n}\ny", 5),
             ("a.java", "void f() throws\n    B,\n    C\n{\n  x;\n}\ny", 5),
             ("a.kt", "const val A = 1\nconst val B = 2\nconst val C = 3", 0),

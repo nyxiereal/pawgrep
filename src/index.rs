@@ -195,12 +195,12 @@ impl Segment {
         self.section(TOMBS).as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)).collect()
     }
 
-    /// File ids for a term, in ascending order.
-    fn postings(&self, term: u64) -> Vec<u32> {
-        self.find(term).unwrap_or_default()
+    /// File ids for a term in the requested range, in ascending order.
+    fn postings(&self, term: u64, range: (u32, u32)) -> Vec<u32> {
+        self.find(term, range).unwrap_or_default()
     }
 
-    fn find(&self, term: u64) -> Option<Vec<u32>> {
+    fn find(&self, term: u64, (start, end): (u32, u32)) -> Option<Vec<u32>> {
         let sparse = self.section(SPARSE);
         let entry = |i: usize| -> Option<(u64, u64)> {
             let b = sparse.get(i * 16..i * 16 + 16)?;
@@ -226,21 +226,33 @@ impl Segment {
                 if id >= self.len() {
                     return None;
                 }
-                let mut ids = vec![id];
+                let mut ids = Vec::new();
                 let mut bits = Bits::default();
-                loop {
+                while id < end {
+                    if id >= start {
+                        ids.push(id);
+                    }
                     if bits.len < 64 {
                         bits.fill(&mut list);
                     }
                     if bits.word == 0 && list.is_empty() && bits.len < 8 {
                         return Some(ids);
                     }
-                    id = id.checked_add(bits.pop(ID_BITS)? as u32)?;
+                    // Each gap of one takes one bit. Directory names often match entire blocks.
+                    if bits.word & 0xff == 0xff {
+                        let run = (bits.word as u64).trailing_ones();
+                        ids.extend((id + 1).max(start)..(id + run).min(end));
+                        bits.word >>= run;
+                        bits.len -= run;
+                        id += run;
+                    } else {
+                        id = id.checked_add(bits.pop(ID_BITS)? as u32)?;
+                    }
                     if id >= self.len() {
                         return None;
                     }
-                    ids.push(id);
                 }
+                return Some(ids);
             }
             if h > term {
                 return None;
@@ -298,6 +310,7 @@ fn too_many() -> io::Error {
 struct Batch {
     pending: Vec<(PathBuf, Meta)>,
     sorted: Listed,
+    incomplete: bool,
 }
 
 impl Batch {
@@ -316,9 +329,16 @@ impl Batch {
 }
 
 /// Each worker sorts batches of paths as it walks the tree.
-fn list(root: &Path) -> io::Result<Vec<Listed>> {
-    let (batches, _) = files::walk(root, files::threads(), None, Batch::default, |batch, p| {
-        let (Ok(rel), Ok(m)) = (p.strip_prefix(root), p.symlink_metadata()) else { return };
+fn list(root: &Path) -> io::Result<(Vec<Listed>, bool)> {
+    let (batches, mut incomplete) = files::walk(root, files::threads(), None, Batch::default, |batch, p| {
+        let Ok(rel) = p.strip_prefix(root) else { return };
+        let m = match p.symlink_metadata() {
+            Ok(m) => m,
+            Err(e) => {
+                batch.incomplete |= files::incomplete_walk(&e);
+                return;
+            }
+        };
         // The change time also moves when a tool restores an old modification time.
         let ctime = (m.ctime() as u64).wrapping_mul(1_000_000_000).wrapping_add(m.ctime_nsec() as u64);
         batch.pending.push((rel.to_owned(), Meta { ctime, size: m.size().min(u64::from(u32::MAX)) as u32 }));
@@ -329,6 +349,7 @@ fn list(root: &Path) -> io::Result<Vec<Listed>> {
     let parts: Vec<_> = batches
         .into_iter()
         .map(|mut batch| {
+            incomplete |= batch.incomplete;
             batch.finish();
             batch.sorted
         })
@@ -337,7 +358,7 @@ fn list(root: &Path) -> io::Result<Vec<Listed>> {
     if n >= 1 << ID_BITS {
         return Err(too_many());
     }
-    Ok(parts)
+    Ok((parts, incomplete))
 }
 
 /// Merge the sorted batches in byte order so a directory occupies one range of ids.
@@ -502,37 +523,40 @@ impl Run {
     }
 }
 
-fn spill(dir: &Path, buf: &mut Vec<u64>, base: usize, written: &AtomicU64, memory: bool) -> io::Result<Run> {
+fn spill(dir: &Path, buf: &mut Vec<u64>, base: usize, written: &AtomicU64, budget: &mut usize) -> io::Result<Run> {
     buf.sort_unstable();
     let mut enc = Vec::new();
     let mut bits = Bits::default();
     let mut last = 0;
-    let mut file = if memory {
-        None
-    } else {
-        let path = dir.join(format!("run-{base}.tmp"));
-        let f = File::options().create_new(true).read(true).write(true).open(&path)?;
-        fs::remove_file(path)?;
-        Some(f)
-    };
-    for &v in buf.iter() {
-        bits.push_run(v + 1 - last, &mut enc);
-        last = v + 1;
-        if enc.len() >= 65536
-            && let Some(f) = &mut file
+    let mut file = None;
+    let mut chunks = buf.chunks(8192);
+    while let Some(chunk) = chunks.next() {
+        for &v in chunk {
+            bits.push_run(v + 1 - last, &mut enc);
+            last = v + 1;
+        }
+        if chunks.len() == 0 {
+            bits.finish(&mut enc);
+        }
+        if file.is_none() && enc.len() > *budget {
+            let path = dir.join(format!("run-{base}.tmp"));
+            file = Some(File::options().create_new(true).read(true).write(true).open(&path)?);
+            fs::remove_file(path)?;
+        }
+        if let Some(f) = &mut file
+            && (enc.len() >= 65536 || chunks.len() == 0)
         {
             f.write_all(&enc)?;
             enc.clear();
         }
     }
-    bits.finish(&mut enc);
     let input: Box<dyn io::BufRead + Send> = if let Some(mut f) = file {
-        f.write_all(&enc)?;
         written.fetch_add(f.metadata()?.len(), Ordering::Relaxed);
         io::Seek::rewind(&mut f)?;
         Box::new(BufReader::new(f))
     } else {
-        Box::new(io::Cursor::new(enc))
+        *budget -= enc.len();
+        Box::new(io::Cursor::new(enc.into_boxed_slice()))
     };
     let remaining = buf.len();
     buf.clear();
@@ -586,7 +610,10 @@ fn write_segment(root: &Path, dir: &Path, name: &str, parts: Vec<Listed>, tombs:
     let (next, written) = (AtomicU32::new(0), AtomicU64::new(0));
     let weights: Vec<_> = (0..n).map(|_| AtomicU32::new(0)).collect();
     let turn = Mutex::new(());
+    let workers = files::threads().min(n.div_ceil(RUN_FILES));
     let work = || -> io::Result<Vec<Run>> {
+        // Leave room for the file table, eight 9 MiB posting buffers and a large source file.
+        let mut budget = (48usize << 20).saturating_sub(n * (size_of::<Meta>() + size_of::<AtomicU32>())) / workers;
         let mut runs = Vec::new();
         let mut paths = Vec::new();
         let mut post = Vec::with_capacity(RUN_POSTINGS.min(n * 256 + 1024));
@@ -638,7 +665,7 @@ fn write_segment(root: &Path, dir: &Path, name: &str, parts: Vec<Listed>, tombs:
                 terms.sort_unstable();
                 terms.dedup();
                 if post.len() + terms.len() > RUN_POSTINGS && !post.is_empty() {
-                    runs.push(spill(dir, &mut post, base, &written, false)?);
+                    runs.push(spill(dir, &mut post, base, &written, &mut budget)?);
                     base = id;
                 }
                 post.extend(terms.iter().map(|t| t << RUN_BITS | (id - base) as u64));
@@ -648,12 +675,12 @@ fn write_segment(root: &Path, dir: &Path, name: &str, parts: Vec<Listed>, tombs:
                 }
             }
             if !post.is_empty() {
-                runs.push(spill(dir, &mut post, base, &written, next.load(Ordering::Relaxed) as usize >= n)?);
+                runs.push(spill(dir, &mut post, base, &written, &mut budget)?);
             }
         }
     };
     let runs = std::thread::scope(|s| -> io::Result<Vec<Run>> {
-        let handles: Vec<_> = (0..files::threads().min(n.div_ceil(RUN_FILES))).map(|_| s.spawn(work)).collect();
+        let handles: Vec<_> = (0..workers).map(|_| s.spawn(work)).collect();
         let mut runs = Vec::new();
         for h in handles {
             runs.extend(h.join().map_err(|_| io::Error::other("a worker panicked"))??);
@@ -692,7 +719,9 @@ fn write_segment(root: &Path, dir: &Path, name: &str, parts: Vec<Listed>, tombs:
     }
     f.sync_all()?;
     fs::rename(&tmp, dir.join(name))?;
-    Ok(total + written.into_inner())
+    // Make the new base durable before removing the delta needed by the old one.
+    File::open(dir)?.sync_all()?;
+    Ok(total + HEADER as u64 + written.into_inner())
 }
 
 fn merge(mut readers: Vec<Run>, w: &mut Counted<BufWriter<File>>) -> io::Result<Vec<(u64, u64)>> {
@@ -796,21 +825,40 @@ pub fn build(root: &Path, force: bool) -> io::Result<Report> {
     }
 }
 
-fn build_once(root: &Path, force: bool) -> io::Result<Report> {
-    let dir = dir_for(root);
-    fs::create_dir_all(&dir)?;
-    let lock = File::create(dir.join("lock"))?;
+fn same_delta(root: &Path, dir: &Path, base: u64, fresh: &Listed, tombs: &[u32]) -> bool {
+    let path = dir.join("delta.idx");
+    let Some(delta) = Segment::open(&path, root) else {
+        return fresh.files.is_empty() && tombs.is_empty() && matches!(path.try_exists(), Ok(false));
+    };
+    // Listed and the segment use the same path order and prefix encoding.
+    delta.h[BASE] == base
+        && delta.len() as usize == fresh.files.len()
+        && delta.section(PATHS) == fresh.paths
+        && delta.tombs() == tombs
+        && fresh.files.iter().enumerate().all(|(id, f)| delta.meta(id as u32) == *f)
+}
+
+fn lock_index(dir: &Path) -> io::Result<File> {
+    let lock = File::options().create(true).truncate(false).write(true).open(dir.join("lock"))?;
     // SAFETY: flock on a descriptor this function owns.
     if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
         return Err(io::Error::other("another process is indexing this tree"));
     }
     // Leftovers of a build that was killed.
-    for e in fs::read_dir(&dir)?.flatten() {
+    for e in fs::read_dir(dir)?.flatten() {
         if e.path().extension().is_some_and(|x| x == "tmp") {
             fs::remove_file(e.path())?;
         }
     }
-    let mut parts = list(root)?;
+    Ok(lock)
+}
+
+fn build_once(root: &Path, force: bool) -> io::Result<Report> {
+    let dir = dir_for(root);
+    fs::create_dir_all(&dir)?;
+    let _lock = lock_index(&dir)?;
+    let started = SystemTime::now();
+    let (mut parts, incomplete) = list(root)?;
     let files = parts.iter().map(|p| p.files.len()).sum();
     let base = if force { None } else { Segment::open(&dir.join("base.idx"), root) };
     let mut report = Report { files, changed: files, removed: 0, full: true, written: 0, size: 0 };
@@ -849,7 +897,16 @@ fn build_once(root: &Path, force: bool) -> io::Result<Report> {
             Ok(())
         })?;
         tombs.extend(id..b.len());
-        if fresh.files.len().max(tombs.len()) <= limit {
+        let small = fresh.files.len().max(tombs.len()) <= limit;
+        if small && same_delta(root, &dir, b.h[BASE], &fresh, &tombs) {
+            (report.changed, report.removed, report.full) = (0, 0, false);
+            if !incomplete {
+                // A verification updates the age without modifying bytes mapped by readers.
+                let _ = File::open(dir.join("base.idx")).and_then(|f| f.set_modified(started));
+            }
+        } else if incomplete {
+            return Err(io::Error::other("could not list all files, keeping the previous index"));
+        } else if small {
             (report.changed, report.removed, report.full) = (fresh.files.len(), tombs.len(), false);
             let base = b.h[BASE];
             drop(b);
@@ -871,11 +928,20 @@ fn build_once(root: &Path, force: bool) -> io::Result<Report> {
 /// Delete the index for `root`. False when there was none.
 pub fn drop_index(root: &Path) -> io::Result<bool> {
     let dir = dir_for(root);
-    if !dir.join("base.idx").exists() {
+    if !dir.try_exists()? {
         return Ok(false);
     }
-    fs::remove_dir_all(dir)?;
-    Ok(true)
+    let _lock = lock_index(&dir)?;
+    let remove = |name| match fs::remove_file(dir.join(name)) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    };
+    let had = remove("base.idx")?;
+    File::open(&dir)?.sync_all()?;
+    // Keep the lock inode so a concurrent builder cannot acquire a different lock.
+    remove("delta.idx")?;
+    Ok(had)
 }
 
 pub struct Index {
@@ -905,7 +971,12 @@ impl Index {
 
     pub fn age_note(&self) -> String {
         let made = self.delta.as_ref().map_or(self.base.h[CREATED], |d| d.h[CREATED]);
-        match now().saturating_sub(made) / 3600 {
+        let now = now();
+        if now.saturating_sub(made) < 3600 {
+            return String::new();
+        }
+        let verified = fs::metadata(dir_for(&self.root).join("base.idx")).map_or(0, |m| m.mtime().max(0) as u64);
+        match now.saturating_sub(made.max(verified)) / 3600 {
             0 => String::new(),
             h if h < 48 => format!("note: index is {h}h old, newer files are missing\n"),
             h => format!("note: index is {} days old, newer files are missing. Run `pawgrep index`.\n", h / 24),
@@ -975,17 +1046,22 @@ impl Index {
         let ranges: Vec<_> = segments.iter().map(|(s, _)| s.range(&self.prefix)).collect();
         let total = self.stats().0;
         // Files a refresh replaced must not count, or the refresh alone would change the ranking.
-        let live = |ids: Vec<u32>, tombs: &[u32], (a, b): (u32, u32)| -> Vec<u32> {
-            if tombs.is_empty() && ids.first().is_none_or(|&i| i >= a) && ids.last().is_none_or(|&i| i < b) {
-                return ids;
+        let live = |mut ids: Vec<u32>, tombs: &[u32]| {
+            if !tombs.is_empty() {
+                ids.retain(|id| tombs.binary_search(id).is_err());
             }
-            let ids = &ids[ids.partition_point(|&i| i < a)..ids.partition_point(|&i| i < b)];
-            ids.iter().copied().filter(|i| tombs.binary_search(i).is_err()).collect()
+            ids
         };
         let mut above = Vec::new();
         path_terms(&String::from_utf8_lossy(&self.prefix), &mut String::new(), |t, c| above.push((t.to_string(), c)));
         let mut df = vec![0; terms.len()];
-        let mut scores: Vec<Vec<f32>> = ranges.iter().map(|r| vec![0.0; (r.1 - r.0) as usize]).collect();
+        let mut scores: Vec<_> = ranges
+            .iter()
+            .map(|r| {
+                let len = (r.1 - r.0) as usize;
+                (vec![0.0; len], vec![0u64; len.div_ceil(64)])
+            })
+            .collect();
         for (t, term) in terms.iter().enumerate() {
             let lists: Vec<_> = segments
                 .iter()
@@ -1001,19 +1077,27 @@ impl Index {
                         }
                     };
                     let postings = |kind| {
-                        let mut ids = s.postings(key(kind, &term.text, term.compound));
+                        let mut ids = s.postings(key(kind, &term.text, term.compound), r);
                         if let Some(t) = fallback {
-                            ids.extend(s.postings(key(kind, t, false)));
+                            ids.extend(s.postings(key(kind, t, false), r));
                             ids.sort_unstable();
                             ids.dedup();
                         }
                         ids
                     };
                     let content = postings(CONTENT);
+                    let names = postings(NAME);
                     // Every file below the requested root shares its name, so only the rest of the path counts.
                     let path = if above.iter().any(|(t, c)| matches(t, *c)) {
                         let mut buf = String::new();
                         let (mut input, mut path) = s.paths_from(r.0);
+                        let mut contains = |part: &[u8]| {
+                            let mut found = false;
+                            path_terms(&String::from_utf8_lossy(part), &mut buf, |t, c| found |= matches(t, c));
+                            found
+                        };
+                        let mut dir = Vec::new();
+                        let mut in_dir = false;
                         (r.0..r.1)
                             .filter(|&id| {
                                 if read_path(&mut input, &mut path).is_none() || s.weight(id) == 0.0 {
@@ -1022,20 +1106,20 @@ impl Index {
                                 let Some(rel) = path.strip_prefix(self.prefix.as_slice()) else {
                                     return false;
                                 };
-                                let mut found = false;
-                                path_terms(&String::from_utf8_lossy(rel), &mut buf, |t, c| found |= matches(t, c));
-                                found
+                                // Split at a word boundary so adjacent files can reuse the directory match.
+                                let end = memchr::memrchr(b'/', rel).map_or(0, |i| i + 1);
+                                if dir != rel[..end] {
+                                    dir.clear();
+                                    dir.extend_from_slice(&rel[..end]);
+                                    in_dir = contains(&dir);
+                                }
+                                in_dir || names.binary_search(&id).is_ok() && contains(&rel[end..])
                             })
                             .collect()
                     } else {
                         postings(PATH)
                     };
-                    [
-                        live(content, tombs, r),
-                        live(path, tombs, r),
-                        live(postings(NAME), tombs, r),
-                        live(postings(DEFINED), tombs, r),
-                    ]
+                    [live(content, tombs), live(path, tombs), live(names, tombs), live(postings(DEFINED), tombs)]
                 })
                 .collect();
             df[t] = lists.iter().map(|l| l[0].len()).sum();
@@ -1043,30 +1127,51 @@ impl Index {
             for (kind, weight) in [(0, 1.0), (1, 0.8), (2, 0.8), (3, 0.8)] {
                 let d = lists.iter().map(|l| l[kind].len()).sum::<usize>() as f32;
                 let idf = (1.0 + (total as f32 - d + 0.5).max(0.0) / (d + 0.5)).ln();
-                for ((list, scores), r) in lists.iter().zip(&mut scores).zip(&ranges) {
+                for ((list, (scores, hits)), r) in lists.iter().zip(&mut scores).zip(&ranges) {
                     for id in &list[kind] {
-                        scores[(id - r.0) as usize] += idf * weight;
+                        let i = (id - r.0) as usize;
+                        scores[i] += idf * weight;
+                        hits[i / 64] |= 1 << (i % 64);
                     }
                 }
             }
         }
-        let mut ranked: Vec<(f32, usize, u32)> = Vec::new();
-        for (n, ((seg, _), r)) in segments.iter().zip(&ranges).enumerate() {
-            for (i, &score) in scores[n].iter().enumerate() {
-                let id = r.0 + i as u32;
-                if score > 0.0 {
-                    // Keep large files in reach so search can score their best sections.
-                    let penalty = 1.0 + seg.meta(id).size.min(120_000) as f32 / 300_000.0;
-                    ranked.push((score / penalty * seg.weight(id), n, id));
-                }
-            }
+        if k == 0 {
+            return (Vec::new(), df, total);
         }
+        let mut ranked: Vec<(f32, usize, u32)> = Vec::new();
         // Ties fall back to the path, so the cut does not depend on which segment holds a file.
         let order = |a: &(f32, usize, u32), b: &(f32, usize, u32)| {
             b.0.total_cmp(&a.0).then_with(|| {
                 if a.1 == b.1 { a.2.cmp(&b.2) } else { segments[a.1].0.path(a.2).cmp(&segments[b.1].0.path(b.2)) }
             })
         };
+        let mut cutoff = 0.0;
+        for (n, ((seg, _), r)) in segments.iter().zip(&ranges).enumerate() {
+            let (scores, hits) = &scores[n];
+            for (block, &mask) in hits.iter().enumerate() {
+                let mut mask = mask;
+                while mask != 0 {
+                    let i = block * 64 + mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    // Both size and path can only reduce the score. Keep ties for the path comparison.
+                    let score = scores[i];
+                    if score <= 0.0 || score < cutoff {
+                        continue;
+                    }
+                    let id = r.0 + i as u32;
+                    let penalty = 1.0 + seg.meta(id).size.min(120_000) as f32 / 300_000.0;
+                    let adjusted = score / penalty * seg.weight(id);
+                    if adjusted >= cutoff {
+                        ranked.push((adjusted, n, id));
+                    }
+                    if ranked.len() == k.saturating_mul(2) {
+                        cutoff = ranked.select_nth_unstable_by(k, order).1.0;
+                        ranked.truncate(k);
+                    }
+                }
+            }
+        }
         if ranked.len() > k {
             ranked.select_nth_unstable_by(k, order);
             ranked.truncate(k);
@@ -1089,26 +1194,46 @@ impl Index {
         };
         let (word, compound) = word_of(name)?;
         let owner_word = owner.and_then(word_of);
-        let mut found: Vec<(u8, PathBuf)> = Vec::new();
+        let mut found = BinaryHeap::<(u8, PathBuf)>::new();
+        let mut total = 0;
         for (seg, tombs) in self.segments() {
             let (a, b) = seg.range(&self.prefix);
-            let with_owner = owner_word.as_ref().map(|(w, c)| seg.postings(key(CONTENT, w, *c))).unwrap_or_default();
-            let defined = seg.postings(key(DEFINED, &word, compound));
-            for id in seg.postings(key(CONTENT, &word, compound)) {
-                if id >= a && id < b && tombs.binary_search(&id).is_err() {
-                    let path = self.full(seg, id);
-                    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
-                    let named = stem == name || owner.is_some_and(|o| stem == o);
-                    let missing = |ids: &[u32]| u8::from(ids.binary_search(&id).is_err());
-                    let rank = if named { 0 } else { 1 + 2 * missing(&defined) + missing(&with_owner) };
-                    found.push((rank, path));
+            let with_owner =
+                owner_word.as_ref().map(|(w, c)| seg.postings(key(CONTENT, w, *c), (a, b))).unwrap_or_default();
+            let defined = seg.postings(key(DEFINED, &word, compound), (a, b));
+            let (mut input, mut path, mut next) = (&[][..], Vec::new(), 0);
+            for id in seg.postings(key(CONTENT, &word, compound), (a, b)) {
+                if tombs.binary_search(&id).is_ok() {
+                    continue;
+                }
+                total += 1;
+                // Ids increase, so decode each shared prefix at most once per block.
+                let start = id as usize / PATH_BLOCK * PATH_BLOCK;
+                if next <= start {
+                    (input, path) = seg.paths_from(start as u32);
+                    next = start;
+                }
+                while next <= id as usize {
+                    if read_path(&mut input, &mut path).is_none() {
+                        path.clear();
+                    }
+                    next += 1;
+                }
+                let rel = Path::new(std::ffi::OsStr::from_bytes(&path));
+                let stem = rel.file_stem().unwrap_or_default().to_string_lossy();
+                let named = stem == name || owner.is_some_and(|o| stem == o);
+                let missing = |ids: &[u32]| u8::from(ids.binary_search(&id).is_err());
+                let rank = if named { 0 } else { 1 + 2 * missing(&defined) + missing(&with_owner) };
+                if found.len() < cap {
+                    found.push((rank, rel.to_owned()));
+                } else if let Some(mut worst) = found.peek_mut()
+                    && (rank, rel) < (worst.0, worst.1.as_path())
+                {
+                    *worst = (rank, rel.to_owned());
                 }
             }
         }
-        let total = found.len();
-        found.sort_unstable();
-        found.truncate(cap);
-        Some((found.into_iter().map(|f| f.1).collect(), total))
+        Some((found.into_sorted_vec().into_iter().map(|(_, p)| self.root.join(p)).collect(), total))
     }
 }
 
@@ -1141,6 +1266,63 @@ mod tests {
         let root = dir.join("project");
         let base = segment(dir, &root, "base.idx", files, &[]);
         Index { base, delta: None, root, prefix: prefix.as_bytes().to_vec(), stats: OnceLock::new() }
+    }
+
+    #[test]
+    fn symbol_cap_keeps_path_order_and_late_named_matches_across_segments() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ix = index(dir.path(), "", &[("a.rs", b"quartz"), ("a/a.rs", b"quartz"), ("b.rs", b"quartz")]);
+        ix.delta = Some(segment(dir.path(), &ix.root, "delta.idx", &[("quartz.rs", b"quartz")], &[2]));
+        let (paths, total) = ix.files_with_symbol("quartz", None, 2).unwrap();
+        assert_eq!(total, 3);
+        assert_eq!(paths, [ix.root.join("quartz.rs"), ix.root.join("a/a.rs")]);
+        assert_eq!(ix.files_with_symbol("quartz", None, 0), Some((Vec::new(), 3)));
+    }
+
+    #[test]
+    fn candidate_cutoff_keeps_later_ties_and_better_matches() {
+        let dir = tempfile::tempdir().unwrap();
+        let base =
+            [("a.rs", b"pear".as_slice()), ("b.rs", b"pear"), ("c.rs", b"pear"), ("d.rs", b"pear"), ("e.rs", b"pear")];
+        let mut ix = index(dir.path(), "", &base);
+        let fresh = [("aa.rs", b"pear".as_slice()), ("z.rs", b"pear mango")];
+        ix.delta = Some(segment(dir.path(), &ix.root, "delta.idx", &fresh, &[0]));
+        let terms = query_terms("pear mango");
+        let (mut paths, df, total) = ix.candidates(&terms, 2);
+        paths.sort();
+        assert_eq!(paths, [ix.root.join("aa.rs"), ix.root.join("z.rs")]);
+        assert_eq!(ix.candidates(&terms, 0), (vec![], df, total));
+    }
+
+    #[test]
+    fn postings_clip_consecutive_ids_at_both_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths: Vec<_> = (0..160).map(|id| format!("{id:03}.rs")).collect();
+        let files: Vec<_> = paths.iter().map(|p| (p.as_str(), b"quartz".as_slice())).collect();
+        let ix = index(dir.path(), "", &files);
+        for (start, end) in [(0, 160), (3, 10), (15, 101), (64, 128), (74, 74), (155, 160)] {
+            assert_eq!(ix.base.postings(key(CONTENT, "quartz", false), (start, end)), (start..end).collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn prefix_matches_depend_on_the_relative_directory_and_file_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let ix = index(
+            dir.path(),
+            "scope/",
+            &[
+                ("scope/other/first.rs", b"real"),
+                ("scope/other/scope.rs", b"real"),
+                ("scope/scope/a.rs", b"real"),
+                ("scope/scope/b.rs", b"real"),
+                ("scope/z/c.rs", b"real"),
+            ],
+        );
+        assert_eq!(
+            ix.candidates(&query_terms("scope"), 5).0,
+            [ix.root.join("scope/other/scope.rs"), ix.root.join("scope/scope/a.rs"), ix.root.join("scope/scope/b.rs"),]
+        );
     }
 
     #[test]
@@ -1190,14 +1372,17 @@ mod tests {
     fn gaps_cross_word_boundaries_and_round_trip_the_largest_run_key() {
         let dir = tempfile::tempdir().unwrap();
         let max = (1u64 << (40 + RUN_BITS)) - 1;
-        for memory in [true, false] {
+        for limit in [usize::MAX, 0, 16384] {
             for mut keys in [
                 vec![max],
                 (0..=52).map(|n| (1u64 << n) - 1).collect(),
                 (0..20000).map(|i| i * 19 + 3).chain([max]).collect(),
             ] {
                 let want = keys.clone();
-                let mut run = spill(dir.path(), &mut keys, 0, &AtomicU64::new(0), memory).unwrap();
+                let mut budget = limit;
+                let written = AtomicU64::new(0);
+                let mut run = spill(dir.path(), &mut keys, 0, &written, &mut budget).unwrap();
+                assert_eq!(written.into_inner() == 0, budget < limit);
                 for key in want {
                     let expected = (key >> RUN_BITS) << ID_BITS | (key & (RUN_FILES as u64 - 1));
                     assert_eq!(run.next().unwrap(), Some(expected));

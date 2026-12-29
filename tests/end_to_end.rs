@@ -571,3 +571,81 @@ fn daemon_restarts_once_per_upgrade_and_never_for_other_copies() {
     assert!(e.ok(&["resume", "playback"]).starts_with("src/player.rs"));
     assert_eq!(starts(), 2);
 }
+
+#[test]
+fn refresh_skips_unreadable_directories() {
+    use std::os::unix::fs::PermissionsExt;
+    let e = Env::new();
+    let dir = e.root().join("src");
+    let perms = fs::metadata(&dir).unwrap().permissions();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::read_dir(&dir).is_err() {
+        assert!(e.ok(&["index"]).starts_with("built"));
+        assert!(e.ok(&["index"]).starts_with("refreshed"));
+    }
+    fs::set_permissions(dir, perms).unwrap();
+}
+
+#[test]
+fn unchanged_refresh_verifies_the_base_and_delta_without_rewriting_them() {
+    use std::os::unix::fs::FileExt;
+    use std::time::UNIX_EPOCH;
+    let e = Env::new();
+    e.fill();
+    e.ok(&["index"]);
+    let data = e.dir.path().join("data");
+    let dir = index_files(&data)[0].parent().unwrap().to_owned();
+    for has_delta in [false, true] {
+        let base = dir.join("base.idx");
+        let delta = dir.join("delta.idx");
+        let newest = if has_delta { &delta } else { &base };
+        fs::File::options().write(true).open(newest).unwrap().write_all_at(&0u64.to_le_bytes(), 8).unwrap();
+        fs::File::open(&base).unwrap().set_modified(UNIX_EPOCH).unwrap();
+        let segments = || (fs::read(&base).unwrap(), fs::read(&delta).ok());
+        let before = segments();
+        assert_eq!(before.1.is_some(), has_delta);
+        assert!(e.ok(&["playback"]).contains("note: index is"));
+        fs::create_dir(dir.join("blocked.tmp")).unwrap();
+        assert!(!e.run(&["index"]).0);
+        fs::remove_dir(dir.join("blocked.tmp")).unwrap();
+        assert_eq!(fs::metadata(&base).unwrap().modified().unwrap(), UNIX_EPOCH);
+        assert!(e.ok(&["index"]).contains(" 0 indexed, 0 replaced or removed, 0.0 MB written"));
+        assert_eq!(segments(), before);
+        assert!(!e.ok(&["playback"]).contains("note: index is"));
+        if !has_delta {
+            e.write("src/net.rs", "fn renamed_connector() {}");
+            e.write("src/added.rs", "fn added_later() {}");
+            fs::remove_file(e.root().join("src/player.rs")).unwrap();
+            assert!(e.ok(&["index"]).contains(" 2 indexed, 2 replaced or removed"));
+        }
+    }
+    assert!(e.ok(&["def", "renamed_connector"]).contains("src/net.rs"));
+    assert!(e.ok(&["def", "added_later"]).contains("src/added.rs"));
+    assert!(e.ok(&["def", "resume_playback"]).contains("no definition"));
+}
+
+#[test]
+fn drop_respects_the_build_lock() {
+    use std::os::fd::AsRawFd;
+    let e = Env::new();
+    e.ok(&["index"]);
+    let dir = index_files(&e.dir.path().join("data"))[0].parent().unwrap().to_owned();
+    let lock = fs::File::open(dir.join("lock")).unwrap();
+    // SAFETY: the lock file stays open across the child process.
+    assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) }, 0);
+    assert!(!e.run(&["index", "--drop"]).0);
+    assert!(dir.join("base.idx").exists());
+    drop(lock);
+    assert!(e.ok(&["index", "--drop"]).contains("deleted"));
+}
+
+#[test]
+fn a_nested_repository_does_not_inherit_ignore_rules() {
+    let e = Env::new();
+    e.write(".gitignore", "*.rs\n");
+    e.write("nested/.git/HEAD", "ref: refs/heads/main\n");
+    e.write("nested/lib.rs", "fn quokka() {}");
+    e.write("plain/lib.rs", "fn quokka() {}");
+    assert!(e.ok(&["-C", "nested", "quokka"]).starts_with("lib.rs:1"));
+    assert_eq!(e.ok(&["-C", "plain", "quokka"]).trim(), "no matches");
+}

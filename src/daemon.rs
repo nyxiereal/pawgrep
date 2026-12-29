@@ -11,7 +11,8 @@ use std::time::{Duration, Instant};
 
 const TIME_LIMIT: Duration = Duration::from_secs(10);
 const IDLE_EXIT: Duration = Duration::from_secs(300);
-const MAX_REQUEST: u64 = 64 << 10;
+pub(crate) const MAX_REQUEST: usize = 64 << 10;
+pub(crate) const TOO_LARGE: &str = "request exceeds 64 KiB";
 /// Searches running at once. Others wait, so parallel agents cannot multiply CPU and memory use.
 const SLOTS: usize = 2;
 
@@ -47,7 +48,10 @@ pub fn socket_path() -> PathBuf {
 
 /// Run one tool call in this process.
 pub fn run(tool: &str, args: &Value, cwd: &Path) -> Result<String, String> {
-    let _slot = Slot::take();
+    run_in_slot(Slot::take(), tool, args, cwd)
+}
+
+fn run_in_slot(_slot: Slot, tool: &str, args: &Value, cwd: &Path) -> Result<String, String> {
     let text = |k: &str| args.get(k).and_then(Value::as_str);
     let need = |k: &str| text(k).filter(|s| !s.trim().is_empty()).ok_or(format!("{k} is required"));
     let deadline = Instant::now() + TIME_LIMIT;
@@ -122,22 +126,45 @@ impl Drop for Slot {
     }
 }
 
-fn answer(shared: &Shared, stream: &UnixStream) -> io::Result<()> {
+/// Read one extra byte so a valid JSON prefix cannot stand in for a longer request.
+pub(crate) fn read_request(input: &mut impl BufRead, line: &mut Vec<u8>) -> io::Result<usize> {
+    line.clear();
+    let n = input.take(MAX_REQUEST as u64 + 1).read_until(b'\n', line)?;
+    if line.last() == Some(&b'\n') {
+        line.pop();
+    }
+    Ok(n)
+}
+
+fn disconnected(stream: &UnixStream) -> bool {
+    // EOF alone can mean the client finished writing and still expects a reply.
+    let mut fd = libc::pollfd { fd: stream.as_raw_fd(), events: 0, revents: 0 };
+    // SAFETY: fd is one writable pollfd and the stream is borrowed for this call.
+    unsafe { libc::poll(&mut fd, 1, 0) > 0 && fd.revents & libc::POLLHUP != 0 }
+}
+
+fn answer(shared: &Shared, mut stream: &UnixStream) -> io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
-    let mut line = String::new();
-    BufReader::new(stream.take(MAX_REQUEST)).read_line(&mut line)?;
-    let result = match serde_json::from_str::<Value>(&line) {
+    let mut line = Vec::new();
+    read_request(&mut BufReader::new(stream), &mut line)?;
+    if line.len() > MAX_REQUEST {
+        return writeln!(stream, "{}", json!({"error": TOO_LARGE}));
+    }
+    let result = match serde_json::from_slice::<Value>(&line) {
         // The request goes back unanswered and the caller retries against the new binary.
         Ok(_) if shared.activated && (shared.lock().retiring || replaced()) => {
             shared.lock().retiring = true;
-            let mut w = stream;
-            return w.write_all(b"{\"stale\":true}\n");
+            return stream.write_all(b"{\"stale\":true}\n");
         }
         Ok(req) => {
+            let slot = Slot::take();
+            if disconnected(stream) {
+                return Ok(());
+            }
             let cwd = PathBuf::from(req["cwd"].as_str().unwrap_or("/"));
-            let tool = req["tool"].as_str().unwrap_or("").to_string();
-            std::panic::catch_unwind(|| run(&tool, &req["args"], &cwd))
+            let tool = req["tool"].as_str().unwrap_or("");
+            std::panic::catch_unwind(|| run_in_slot(slot, tool, &req["args"], &cwd))
                 .unwrap_or_else(|_| Err("internal error, see the pawgrep journal".into()))
         }
         Err(e) => Err(format!("bad request: {e}")),
@@ -146,8 +173,7 @@ fn answer(shared: &Shared, stream: &UnixStream) -> io::Result<()> {
         Ok(t) => json!({"ok": t}),
         Err(e) => json!({"error": e}),
     };
-    let mut w = stream;
-    w.write_all(format!("{reply}\n").as_bytes())
+    stream.write_all(format!("{reply}\n").as_bytes())
 }
 
 /// The listener systemd passed in, or a new one.
@@ -214,11 +240,16 @@ pub fn serve() -> io::Result<()> {
 
 /// Ask the daemon, or do the work here when no daemon answers. A search changes nothing, so repeating it is safe.
 pub fn call(tool: &str, args: &Value, cwd: &Path) -> Result<String, String> {
+    let Some(dir) = cwd.to_str() else { return run(tool, args, cwd) };
+    let req = json!({"tool": tool, "args": args, "cwd": dir});
+    let line = format!("{req}\n");
+    if line.len() > MAX_REQUEST + 1 {
+        return Err(TOO_LARGE.into());
+    }
     let ask = || -> io::Result<Value> {
         let stream = UnixStream::connect(socket_path())?;
         stream.set_read_timeout(Some(Duration::from_secs(90)))?;
-        let req = json!({"tool": tool, "args": args, "cwd": cwd});
-        (&stream).write_all(format!("{req}\n").as_bytes())?;
+        (&stream).write_all(line.as_bytes())?;
         let mut line = String::new();
         BufReader::new(&stream).read_line(&mut line)?;
         Ok(serde_json::from_str(&line)?)
@@ -240,4 +271,28 @@ pub fn call(tool: &str, args: &Value, cwd: &Path) -> Result<String, String> {
         std::thread::sleep(Duration::from_millis(20));
     }
     run(tool, args, cwd)
+}
+
+#[test]
+fn a_client_can_finish_writing_and_still_wait_for_results() {
+    let (client, server) = UnixStream::pair().unwrap();
+    client.shutdown(std::net::Shutdown::Write).unwrap();
+    assert!(!disconnected(&server));
+    drop(client);
+    assert!(disconnected(&server));
+}
+
+#[test]
+fn request_limit_excludes_newline_and_rejects_valid_prefixes() {
+    let mut line = Vec::new();
+    let prefix = format!("{{}}{}", " ".repeat(MAX_REQUEST - 2));
+    let input = format!("{prefix}\n{prefix}extra\nnext\n");
+    let mut reader = input.as_bytes();
+    read_request(&mut reader, &mut line).unwrap();
+    assert_eq!(line.len(), MAX_REQUEST);
+    read_request(&mut reader, &mut line).unwrap();
+    assert!(line.len() > MAX_REQUEST);
+    reader.skip_until(b'\n').unwrap();
+    read_request(&mut reader, &mut line).unwrap();
+    assert_eq!(line, b"next");
 }
