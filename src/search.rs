@@ -77,7 +77,7 @@ impl Matcher {
     fn matches(&self, b: &[u8], s: usize, t: usize) -> bool {
         let term = &self.terms[t];
         if term.compound {
-            return (s == 0 || !is_word(b[s - 1])) && b.get(s + term.text.len()).is_none_or(|&c| !is_word(c));
+            return word_starts(b, s) && word_ends(b, s + term.text.len());
         }
         if !part_starts(b, s) {
             return false;
@@ -180,7 +180,7 @@ struct Hit {
 
 // A declaration can lose to dozens of short imports before we even look at the matching lines.
 fn declares(buf: &[u8], at: usize, term: &Term, rel: &str) -> bool {
-    if at > 0 && is_word(buf[at - 1]) {
+    if !word_starts(buf, at) {
         return false;
     }
     let from = at.saturating_sub(400);

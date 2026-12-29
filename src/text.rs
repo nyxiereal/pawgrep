@@ -31,6 +31,33 @@ pub fn is_word(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80
 }
 
+/// Length of the non-ASCII punctuation or space at `i`, such as a byte order mark or a curly quote, and 0 for a letter.
+pub fn separator(b: &[u8], i: usize) -> usize {
+    match b[i..] {
+        // Latin-1 signs, except the letters among them.
+        [0xc2, c, ..] if (0xa0..=0xbf).contains(&c) && !matches!(c, 0xaa | 0xb5 | 0xba) => 2,
+        // Quotes, dashes, spaces and ellipses. Zero-width joiners occur inside words.
+        [0xe2, 0x80, c, ..] if !matches!(c, 0x8c | 0x8d) => 3,
+        // CJK commas, full stops and brackets.
+        [0xe3, 0x80, 0x80..=0x82 | 0x88..=0x91, ..] | [0xef, 0xbb, 0xbf, ..] => 3,
+        _ => 0,
+    }
+}
+
+fn after_separator(b: &[u8], i: usize) -> bool {
+    (2..=3).any(|n| i >= n && separator(b, i - n) == n)
+}
+
+/// True when the character before `i` cannot belong to the same identifier.
+pub fn word_starts(b: &[u8], i: usize) -> bool {
+    i == 0 || !is_word(b[i - 1]) || b[i - 1] >= 0x80 && after_separator(b, i)
+}
+
+/// True when no identifier continues at `i`.
+pub fn word_ends(b: &[u8], i: usize) -> bool {
+    b.get(i).is_none_or(|&c| !is_word(c) || c >= 0x80 && separator(b, i) > 0)
+}
+
 /// Reduce an ASCII lowercase word so that `resolve`, `resolver` and `resolving` compare equal.
 pub fn stem(word: &str) -> &str {
     if !word.is_ascii() {
@@ -67,13 +94,16 @@ pub fn part_starts(b: &[u8], i: usize) -> bool {
     if !p.is_ascii_alphanumeric() && p < 0x80 {
         return true;
     }
+    if p >= 0x80 && after_separator(b, i) {
+        return true;
+    }
     c.is_ascii_uppercase() && (!p.is_ascii_uppercase() || b.get(i + 1).is_some_and(u8::is_ascii_lowercase))
 }
 
 /// End of the part that starts at `i`.
 pub fn part_end(b: &[u8], i: usize) -> usize {
     let mut j = i + 1;
-    while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] >= 0x80) && !part_starts(b, j) {
+    while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] >= 0x80 && separator(b, j) == 0) && !part_starts(b, j) {
         j += 1;
     }
     j
@@ -83,12 +113,12 @@ pub fn part_end(b: &[u8], i: usize) -> usize {
 pub fn each_term(b: &[u8], buf: &mut String, mut f: impl FnMut(&str, bool)) {
     let mut i = 0;
     while i < b.len() {
-        if !is_word(b[i]) {
-            i += 1;
+        if word_ends(b, i) {
+            i += separator(b, i).max(1);
             continue;
         }
         let start = i;
-        while i < b.len() && is_word(b[i]) {
+        while !word_ends(b, i) {
             i += 1;
         }
         let word = &b[start..i];
@@ -150,6 +180,18 @@ mod tests {
             ["http", "serv", "httpserver", "use", "adpf", "hint", "use_adpf_hint"]
         );
         assert_eq!(all("sha256 żółw"), ["sha256", "żółw"]);
+    }
+
+    #[test]
+    fn punctuation_outside_ascii_separates_words() {
+        assert_eq!(
+            all("\u{feff}earlybird “każdy” départ… naïve—lateBird"),
+            ["earlybird", "każdy", "départ", "naïve", "late", "bird", "latebird"]
+        );
+        assert_eq!(all("«żółw»\u{a0}µs 設定。値"), ["żółw", "µs", "設定", "値"]);
+        // Joiners belong to the word, and a cut sequence is not punctuation.
+        assert_eq!(all("می\u{200c}خواهم"), ["می\u{200c}خواهم"]);
+        assert_eq!(separator(b"\xe2\x80", 0), 0);
     }
 
     #[test]
