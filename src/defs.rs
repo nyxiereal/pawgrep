@@ -274,7 +274,7 @@ pub fn def_strength(line: &str, start: usize, end: usize, fam: Family) -> u8 {
         if direct
             && gap.starts_with([' ', '\t'])
             && typed
-            && !after.is_empty()
+            && (!after.is_empty() || fam == Family::Kotlin)
             && !after.starts_with(['(', ')', '*', '&', '<', '>', '{', '['])
         {
             return shallow(VALUE);
@@ -296,16 +296,20 @@ pub fn def_strength(line: &str, start: usize, end: usize, fam: Family) -> u8 {
         match fam {
             Family::TypeFirst => {
                 // `ready && check(x)` is an expression, and `void * alloc(x)` is not.
-                let argument =
-                    after.trim_end().ends_with(',') && after.matches('(').count() == after.matches(')').count();
+                let argument = after.trim_end().ends_with("),")
+                    && !after.contains(':')
+                    && after.matches('(').count() == after.matches(')').count();
                 // Indented, `a * check(b)` is usually the rest of an expression, unless it opens a body or names a C type.
                 let indented = pre.len() > trimmed.len();
-                let product = (trimmed.contains(" * ") || trimmed.contains(" & "))
+                let product = [" * ", " & ", " && "].iter().any(|op| trimmed.contains(op))
                     && !after.trim_end().ends_with('{')
                     && !words(trimmed).next().is_some_and(|w| C_TYPE_WORDS.contains(&w));
                 let expression = argument
-                    || indented && (product || trimmed.contains(" && "))
-                    || NOT_TYPES.contains(&&line[start..end])
+                    || indented && product
+                    || matches!(
+                        &line[start..end],
+                        "sizeof" | "typeof" | "if" | "for" | "while" | "switch" | "catch" | "return"
+                    )
                     || trimmed.starts_with(|c: char| c.is_ascii_digit())
                     || trimmed.starts_with("&&")
                     || trimmed.contains(" ? ");
@@ -518,7 +522,9 @@ pub fn body_within(lines: &[&str], start: usize, fam: Family, limit: usize) -> O
                     // `}` can also end an inline type, or a lambda in the middle of an expression.
                     let rest = line[i + 1..].trim_start();
                     let next_chains = next.starts_with(['.', '?', '|', '&', '>'])
-                        || ["else", "catch", "finally"].iter().any(|w| next.starts_with(w));
+                        || words(next)
+                            .next()
+                            .is_some_and(|w| matches!(w, "else" | "catch" | "finally") && next.starts_with(w));
                     if !(carries_on(rest) || rest.is_empty() && next_chains) {
                         return Some(n);
                     }
@@ -543,10 +549,15 @@ pub fn body_within(lines: &[&str], start: usize, fam: Family, limit: usize) -> O
             || lists
             || line.trim_end().ends_with("->")
             || line.trim_end().ends_with("=>");
-        if hangs || carries_on(next) || next.starts_with("->") || next.starts_with("&&") {
+        // A finished value is not followed by its own block, and `with(x) {` in Kotlin is a call.
+        let bound = line.contains('=') && words(line).any(|w| matches!(w, "let" | "var" | "val" | "const"));
+        let separate = bound && next.starts_with('{') || next.starts_with("with(");
+        if hangs || !separate && carries_on(next) || next.starts_with("->") || next.starts_with("&&") {
             continue;
         }
-        let deeper = indent(lines.get(n + 1).unwrap_or(&"")) > indent(lines[start]);
+        // A blanked comment is a line of spaces, and it may stand between a property and its getter.
+        let below = lines[n + 1..].iter().take(32).find(|l| l.is_empty() || !l.trim().is_empty());
+        let deeper = below.is_some_and(|l| indent(l) > indent(lines[start]));
         return Some(if deeper { indented_end(lines, start) } else { n });
     }
     None
@@ -1047,6 +1058,7 @@ mod tests {
             ("a.kt", "data class Song(val id: String)", "Song"),
             ("a.kt", "    private val cache: Map<String, Int> = mapOf()", "cache"),
             ("a.kt", "val Context.store by lazy {", "store"),
+            ("a.kt", "  val afkTimeout", "afkTimeout"),
             ("a.ts", "export default function App() {", "App"),
             ("a.ts", "const useThing = () => {", "useThing"),
             ("a.ts", "  async load<T>(id: string): Promise<T> {", "load"),
@@ -1076,6 +1088,10 @@ mod tests {
             ("a.ts", "export type Foo<T> =", "Foo"),
             ("a.ts", "  render(): Node {", "render"),
             ("A.java", "    private static List<Integer> ids(String a) {", "ids"),
+            ("A.java", "    public int delete(Uri uri) {", "delete"),
+            ("A.java", "    public static <T> T await(Task<T> t) throws A,", "await"),
+            ("a.cc", "Widget::Widget(int x) : a(x),", "Widget"),
+            ("a.cc", "    int && ns_get(int *p) {", "ns_get"),
         ] {
             assert!(strength(path, line, name) >= VALUE, "{line}");
         }
@@ -1167,6 +1183,10 @@ mod tests {
             ("a.ts", "type State =\n  | { a: 1 }\n  /** Note. */\n  | { b: 1 }\n  | { c: 1 };\nfoo", 4),
             ("a.c", "int f(int x)\n// Note.\n{\n  a();\n}\nint g;", 4),
             ("a.kt", "val a = 1\n\n// Note.\nval b = 2", 0),
+            ("a.calx", "let x = f(1)\n\n// Note.\n{\n  a()\n}", 0),
+            ("a.kt", "  val a: Boolean\n    // Note.\n    get() = b\n\n  val c = 1", 2),
+            ("a.kt", "val x = 1\nwith(b) {\n  a()\n}", 0),
+            ("a.ts", "  handle() {\n    return 1;\n  }\n                          \n  catchError() {\n  }", 2),
             ("a.go", "func f(d <-chan struct{}) interface{} {\n\treturn 1\n}\nx", 2),
             ("a.java", "public class A\n    extends B {\n  int x;\n}\nx", 3),
         ] {
