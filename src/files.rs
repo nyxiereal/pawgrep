@@ -37,63 +37,71 @@ const SKIP_FILES: &[&str] = &[
     "Gemfile.lock",
     "flake.lock",
 ];
-const SKIP_EXTS: &[&str] = &[
-    "png",
-    "jpg",
-    "jpeg",
-    "gif",
-    "webp",
-    "avif",
-    "ico",
-    "bmp",
-    "svg",
-    "pdf",
-    "mp3",
-    "mp4",
-    "mkv",
-    "ogg",
-    "opus",
-    "wav",
-    "flac",
-    "webm",
-    "zip",
-    "gz",
-    "xz",
-    "zst",
-    "bz2",
-    "7z",
-    "tar",
-    "jar",
-    "apk",
-    "aar",
-    "apex",
-    "dex",
-    "class",
-    "o",
-    "a",
-    "so",
-    "dll",
-    "exe",
-    "dylib",
-    "rlib",
-    "rmeta",
-    "bin",
-    "img",
-    "dat",
-    "db",
-    "sqlite",
-    "woff",
-    "woff2",
-    "ttf",
-    "otf",
-    "eot",
-    "pyc",
-    "wasm",
-    "map",
-    "pb",
-    "onnx",
-    "safetensors",
-];
+
+fn skip_ext(ext: &[u8]) -> bool {
+    let mut lower = [0; b"safetensors".len()];
+    let Some(lower) = lower.get_mut(..ext.len()) else { return false };
+    lower.copy_from_slice(ext);
+    lower.make_ascii_lowercase();
+    matches!(
+        &*lower,
+        b"png"
+            | b"jpg"
+            | b"jpeg"
+            | b"gif"
+            | b"webp"
+            | b"avif"
+            | b"ico"
+            | b"bmp"
+            | b"svg"
+            | b"pdf"
+            | b"mp3"
+            | b"mp4"
+            | b"mkv"
+            | b"ogg"
+            | b"opus"
+            | b"wav"
+            | b"flac"
+            | b"webm"
+            | b"zip"
+            | b"gz"
+            | b"xz"
+            | b"zst"
+            | b"bz2"
+            | b"7z"
+            | b"tar"
+            | b"jar"
+            | b"apk"
+            | b"aar"
+            | b"apex"
+            | b"dex"
+            | b"class"
+            | b"o"
+            | b"a"
+            | b"so"
+            | b"dll"
+            | b"exe"
+            | b"dylib"
+            | b"rlib"
+            | b"rmeta"
+            | b"bin"
+            | b"img"
+            | b"dat"
+            | b"db"
+            | b"sqlite"
+            | b"woff"
+            | b"woff2"
+            | b"ttf"
+            | b"otf"
+            | b"eot"
+            | b"pyc"
+            | b"wasm"
+            | b"map"
+            | b"pb"
+            | b"onnx"
+            | b"safetensors"
+    )
+}
 
 pub fn threads() -> usize {
     std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 8)
@@ -103,25 +111,22 @@ pub fn threads() -> usize {
 const HIDDEN_OK: &[&str] = &[".github", ".gitlab", ".gitlab-ci.yml", ".circleci", ".forgejo", ".gitea", ".buildkite"];
 
 fn wanted(e: &DirEntry, mounts: &[PathBuf]) -> bool {
-    let name = e.file_name().to_string_lossy();
     if e.depth() == 0 {
         return true;
     }
-    if name.starts_with('.') && !HIDDEN_OK.contains(&&*name) {
+    let name = e.file_name().as_encoded_bytes();
+    if name.starts_with(b".") && !HIDDEN_OK.iter().any(|ok| name == ok.as_bytes()) {
         return false;
     }
     if e.file_type().is_some_and(|t| t.is_dir()) {
         // AOSP has no top-level .gitignore to exclude its build output.
-        let aosp_out = name == "out" && e.path().parent().is_some_and(|p| p.join(".repo").exists());
-        return !(aosp_out || SKIP_DIRS.contains(&&*name) || mounts.iter().any(|m| m == e.path()));
+        let aosp_out = name == b"out" && e.path().parent().is_some_and(|p| p.join(".repo").exists());
+        return !(aosp_out || SKIP_DIRS.iter().any(|d| name == d.as_bytes()) || mounts.iter().any(|m| m == e.path()));
     }
-    if SKIP_FILES.contains(&&*name) {
+    if SKIP_FILES.iter().any(|f| name == f.as_bytes()) {
         return false;
     }
-    match name.rsplit_once('.') {
-        Some((_, ext)) => !SKIP_EXTS.iter().any(|e| ext.eq_ignore_ascii_case(e)),
-        None => true,
-    }
+    memchr::memrchr(b'.', name).is_none_or(|i| !skip_ext(&name[i + 1..]))
 }
 
 /// Visit files on several threads. Each thread owns a `T`, and all of them are returned.
@@ -228,4 +233,17 @@ fn mounts_below(path: &Path) -> Vec<PathBuf> {
     let table = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
     let points = table.lines().filter_map(|l| l.split(' ').nth(4)).map(|m| PathBuf::from(m.replace("\\040", " ")));
     points.filter(|m| m.starts_with(path)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn skips_binary_extensions_in_any_ascii_case() {
+        assert!(skip_ext(b"JpG"));
+        assert!(skip_ext(b"SAFETENSORS"));
+        assert!(!skip_ext(b"safetensors2"));
+        assert!(!skip_ext(b"rs"));
+    }
 }
