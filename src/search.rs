@@ -1,0 +1,360 @@
+//! Ranked keyword search: BM25 over whole files, then the best passage inside each leading file.
+use crate::defs::{clip, defined_name, enclosing};
+use crate::files::{self, read_text};
+use crate::index::Index;
+use crate::text::{MAX_TERMS, Term, each_term, is_word, part_end, part_starts, query_terms, stem};
+use aho_corasick::{AhoCorasick, AhoCorasickKind, MatchKind};
+use std::fmt::Write;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Instant;
+
+const CANDIDATES: usize = 60;
+const WINDOW: usize = 30;
+const MAX_OUTPUT: usize = 1600;
+pub const DEFAULT_LIMIT: usize = 5;
+pub const MAX_LIMIT: usize = 20;
+
+pub struct Matcher {
+    terms: Vec<Term>,
+    ac: AhoCorasick,
+}
+
+impl Matcher {
+    pub fn new(terms: Vec<Term>) -> Result<Self, String> {
+        let ac = AhoCorasick::builder()
+            .ascii_case_insensitive(true)
+            .match_kind(MatchKind::Standard)
+            .kind(Some(AhoCorasickKind::DFA))
+            .build(terms.iter().map(|t| &t.text))
+            .map_err(|e| e.to_string())?;
+        Ok(Self { terms, ac })
+    }
+
+    /// Call `f(offset, term)` for every term in `b`, by the same rules as `each_term`.
+    fn each(&self, b: &[u8], mut f: impl FnMut(usize, usize)) {
+        for m in self.ac.find_overlapping_iter(b) {
+            let (s, t) = (m.start(), m.pattern().as_usize());
+            let term = &self.terms[t];
+            let hit = if term.compound {
+                (s == 0 || !is_word(b[s - 1])) && b.get(m.end()).is_none_or(|&c| !is_word(c))
+            } else {
+                part_starts(b, s) && {
+                    let part = &b[s..part_end(b, s)];
+                    let mut low = [0u8; 64];
+                    part.len() <= 64 && {
+                        low[..part.len()].copy_from_slice(part);
+                        low[..part.len()].make_ascii_lowercase();
+                        std::str::from_utf8(&low[..part.len()]).is_ok_and(|p| stem(p) == term.text)
+                    }
+                }
+            };
+            if hit {
+                f(s, t);
+            }
+        }
+    }
+}
+
+pub fn is_test_path(rel: &str) -> bool {
+    let l = rel.to_ascii_lowercase();
+    l.split('/').any(|p| matches!(p, "test" | "tests" | "testing" | "spec" | "__tests__" | "testdata" | "fixtures" | "androidtest"))
+        || ["_test.", ".test.", "test.java", "test.kt", "tests.kt", ".spec."].iter().any(|s| l.contains(s))
+}
+
+/// Files that repeat common words without explaining code rank lower.
+pub fn path_weight(rel: &str, wants_tests: bool) -> f32 {
+    let l = rel.to_ascii_lowercase();
+    let name = l.rsplit('/').next().unwrap_or(&l);
+    let mut w = 1.0;
+    if !wants_tests && is_test_path(rel) {
+        w *= 0.7;
+    }
+    let locale = l.contains("/values-") || l.contains("/locales/") || l.contains("/lang/") || l.contains("/i18n/");
+    if locale || name.starts_with("changelog") || l.contains("/changelogs/") {
+        w *= 0.5;
+    }
+    match name.rsplit_once('.').map(|x| x.1) {
+        Some("json" | "jsonl" | "csv" | "tsv" | "xml" | "po" | "pot" | "xlf" | "lsdump" | "txt" | "log" | "patch" | "diff" | "html" | "css") => w * 0.65,
+        _ => w,
+    }
+}
+
+struct Hit {
+    path: PathBuf,
+    rel: String,
+    len: usize,
+    tf: [u16; MAX_TERMS],
+}
+
+fn count(m: &Matcher, root: &Path, path: &Path, buf: &[u8]) -> Option<Hit> {
+    let mut tf = [0u16; MAX_TERMS];
+    let mut any = false;
+    m.each(buf, |_, t| {
+        tf[t] = tf[t].saturating_add(1);
+        any = true;
+    });
+    let rel = path.strip_prefix(root).unwrap_or(path).to_string_lossy().into_owned();
+    if !any {
+        m.each(rel.as_bytes(), |_, _| any = true);
+    }
+    any.then(|| Hit { path: path.to_path_buf(), rel, len: buf.len(), tf })
+}
+
+/// Run `visit` over `paths` on several threads. The flag is true when the deadline cut it short.
+pub fn each_path<T: Send>(
+    paths: &[PathBuf],
+    deadline: Instant,
+    new: impl Fn() -> T + Sync,
+    visit: impl Fn(&mut T, &Path) + Sync,
+) -> (Vec<T>, bool) {
+    let (next, late, done) = (AtomicUsize::new(0), AtomicBool::new(false), Mutex::new(Vec::new()));
+    std::thread::scope(|s| {
+        for _ in 0..files::threads().min(paths.len().max(1)) {
+            s.spawn(|| {
+                let mut local = new();
+                while let Some(p) = paths.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    if Instant::now() > deadline {
+                        late.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                    visit(&mut local, p);
+                }
+                if let Ok(mut d) = done.lock() {
+                    d.push(local);
+                }
+            });
+        }
+    });
+    (done.into_inner().unwrap_or_default(), late.into_inner())
+}
+
+#[derive(Debug)]
+pub struct Place {
+    pub rel: String,
+    pub start: usize,
+    pub end: usize,
+    pub label: Option<String>,
+    pub lines: Vec<(usize, String)>,
+    pub score: f32,
+}
+
+#[derive(Debug)]
+pub struct Found {
+    pub places: Vec<Place>,
+    pub note: String,
+}
+
+pub fn search(root: &Path, query: &str, limit: usize, deadline: Instant) -> Result<Found, String> {
+    let terms = query_terms(query);
+    if terms.is_empty() {
+        return Err("query has no searchable words".into());
+    }
+    let n = terms.len();
+    let m = Matcher::new(terms)?;
+    let mut note = String::new();
+    let visit = |(buf, hits, seen): &mut (Vec<u8>, Vec<Hit>, (usize, usize)), path: &Path| {
+        if read_text(path, buf) {
+            seen.0 += 1;
+            seen.1 += buf.len();
+            hits.extend(count(&m, root, path, buf));
+        }
+    };
+    let new = || (Vec::new(), Vec::new(), (0, 0));
+
+    let (parts, late, stats) = if let Some(ix) = Index::covering(root) {
+        let (paths, df, total) = ix.candidates(&m.terms, 400);
+        note.push_str(&ix.age_note());
+        let (parts, late) = each_path(&paths, deadline, new, visit);
+        (parts, late, Some((df, total)))
+    } else {
+        let (parts, late) = files::walk(root, files::threads(), Some(deadline), new, visit);
+        (parts, late, None)
+    };
+    let scanned: usize = parts.iter().map(|p| p.2.0).sum();
+    let bytes: usize = parts.iter().map(|p| p.2.1).sum();
+    let hits: Vec<Hit> = parts.into_iter().flat_map(|p| p.1).collect();
+    if late {
+        let _ = writeln!(
+            note,
+            "note: stopped at the time limit after {scanned} files. Pass a narrower root, or run `pawgrep index` on this tree."
+        );
+    }
+
+    let (df, total) = stats.unwrap_or_else(|| {
+        let mut df = vec![0usize; n];
+        for h in &hits {
+            for (d, &c) in df.iter_mut().zip(&h.tf) {
+                *d += usize::from(c > 0);
+            }
+        }
+        (df, scanned)
+    });
+    let idf: Vec<f32> = df
+        .iter()
+        .map(|&d| {
+            let (d, t) = (d as f32, total.max(d) as f32);
+            (1.0 + (t - d + 0.5) / (d + 0.5)).ln()
+        })
+        .collect();
+    let all_idf: f32 = idf.iter().sum::<f32>().max(f32::MIN_POSITIVE);
+    let mean = (bytes / scanned.max(1)).max(1) as f32;
+    let wants_tests = m.terms.iter().any(|t| matches!(t.text.as_str(), "test" | "spec" | "fixture"));
+
+    let mut ranked: Vec<(f32, &Hit)> = hits
+        .iter()
+        .map(|h| {
+            let norm = 1.2 * (0.4 + 0.6 * h.len as f32 / mean);
+            let (mut score, mut covered) = (0.0, 0.0);
+            let mut in_path = [false; MAX_TERMS];
+            let name_at = h.rel.rfind('/').map_or(0, |i| i + 1);
+            m.each(h.rel.as_bytes(), |at, t| {
+                if !in_path[t] {
+                    in_path[t] = true;
+                    score += idf[t] * if at >= name_at { 1.6 } else { 0.8 };
+                }
+            });
+            for t in 0..n {
+                let c = f32::from(h.tf[t]);
+                score += idf[t] * c * 2.2 / (c + norm);
+                if c > 0.0 || in_path[t] {
+                    covered += idf[t];
+                }
+            }
+            (score * (0.4 + 0.6 * covered / all_idf) * path_weight(&h.rel, wants_tests), h)
+        })
+        .collect();
+    ranked.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.rel.cmp(&b.1.rel)));
+    ranked.truncate(CANDIDATES);
+    let top = ranked.first().map_or(1.0, |r| r.0).max(f32::MIN_POSITIVE);
+
+    let mut buf = Vec::new();
+    let mut places = Vec::with_capacity(ranked.len());
+    for (score, h) in ranked {
+        if !read_text(&h.path, &mut buf) {
+            continue;
+        }
+        let mut p = passage(&m, &idf, &String::from_utf8_lossy(&buf));
+        p.score = score / top + 0.5 * p.score / all_idf * path_weight(&h.rel, wants_tests);
+        p.rel.clone_from(&h.rel);
+        places.push(p);
+    }
+    places.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.rel.cmp(&b.rel)));
+    places.truncate(limit.clamp(1, MAX_LIMIT));
+    Ok(Found { places, note })
+}
+
+/// The window of lines that covers the most query weight.
+fn passage(m: &Matcher, idf: &[f32], text: &str) -> Place {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut starts = Vec::with_capacity(lines.len());
+    let base = text.as_ptr() as usize;
+    starts.extend(lines.iter().map(|l| l.as_ptr() as usize - base));
+    let mut hits: Vec<(usize, usize)> = Vec::new();
+    m.each(text.as_bytes(), |at, t| {
+        let line = starts.partition_point(|&s| s <= at).saturating_sub(1);
+        if hits.last() != Some(&(line, t)) {
+            hits.push((line, t));
+        }
+    });
+    let names: Vec<bool> = hits
+        .iter()
+        .map(|&(l, t)| {
+            defined_name(lines[l]).is_some_and(|(s, e)| {
+                let mut found = false;
+                m.each(&lines[l].as_bytes()[s..e], |_, x| found |= x == t);
+                found
+            })
+        })
+        .collect();
+
+    let mut counts = vec![0u32; idf.len()];
+    let mut named = vec![0u32; idf.len()];
+    let (mut best, mut span) = (0.0f32, (0, 0));
+    let mut lo = 0;
+    for hi in 0..hits.len() {
+        let (line, t) = hits[hi];
+        counts[t] += 1;
+        named[t] += u32::from(names[hi]);
+        while hits[lo].0 + WINDOW <= line {
+            counts[hits[lo].1] -= 1;
+            named[hits[lo].1] -= u32::from(names[lo]);
+            lo += 1;
+        }
+        let s: f32 = (0..idf.len())
+            .filter(|&i| counts[i] > 0)
+            .map(|i| idf[i] * (1.0 + 0.15 * (counts[i] as f32).ln() + if named[i] > 0 { 0.6 } else { 0.0 }))
+            .sum();
+        if s > best {
+            (best, span) = (s, (lo, hi));
+        }
+    }
+    let empty = Place { rel: String::new(), start: 1, end: lines.len().clamp(1, WINDOW), label: None, lines: Vec::new(), score: 0.0 };
+    if hits.is_empty() {
+        return empty;
+    }
+    let (first, last) = (hits[span.0].0, hits[span.1].0);
+
+    // Show the two lines that carry the most distinct query weight.
+    let mut weights: Vec<(f32, usize)> = Vec::new();
+    let mut i = span.0;
+    while i <= span.1 {
+        let line = hits[i].0;
+        let mut seen = [false; MAX_TERMS];
+        let mut w = 0.0;
+        while i <= span.1 && hits[i].0 == line {
+            if !std::mem::replace(&mut seen[hits[i].1], true) {
+                w += idf[hits[i].1];
+            }
+            i += 1;
+        }
+        weights.push((w, line));
+    }
+    weights.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+    weights.truncate(2);
+    weights.sort_by_key(|w| w.1);
+    let label = enclosing(&lines, first);
+    let shown = weights
+        .iter()
+        .filter(|w| Some(w.1) != label)
+        .map(|w| (w.1 + 1, clip(lines[w.1].trim(), 110).to_string()))
+        .collect();
+    Place {
+        start: first + 1,
+        end: last + 1,
+        label: label.map(|l| clip(lines[l].trim(), 110).trim_end_matches('{').trim_end().to_string()),
+        lines: shown,
+        score: best,
+        ..empty
+    }
+}
+
+/// Compact text for a model. Drops detail before it drops places.
+pub fn render(found: &Found) -> String {
+    let mut out = found.note.clone();
+    if found.places.is_empty() {
+        out.push_str("no matches");
+        return out;
+    }
+    let budget = MAX_OUTPUT * found.places.len().max(DEFAULT_LIMIT) / DEFAULT_LIMIT;
+    for p in &found.places {
+        let _ = write!(out, "{}:{}-{}", p.rel, p.start, p.end);
+        if out.len() < budget {
+            if let Some(l) = &p.label {
+                let _ = write!(out, " {l}");
+            }
+            for (n, l) in &p.lines {
+                let _ = write!(out, "\n  {n}: {l}");
+            }
+        }
+        out.push('\n');
+    }
+    out.truncate(out.trim_end().len());
+    out
+}
+
+/// Path terms, kept apart from content terms in the index.
+pub fn path_terms(rel: &str, buf: &mut String, mut f: impl FnMut(&str)) {
+    each_term(rel.as_bytes(), buf, |t, _| f(t));
+}

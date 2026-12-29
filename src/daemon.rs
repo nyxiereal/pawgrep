@@ -1,0 +1,183 @@
+//! The shared process that runs searches. One JSON request and one JSON reply per connection.
+use crate::{defs, files, search};
+use serde_json::{Value, json};
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::os::fd::FromRawFd;
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+const TIME_LIMIT: Duration = Duration::from_secs(10);
+const IDLE_EXIT: Duration = Duration::from_secs(300);
+const MAX_REQUEST: u64 = 64 << 10;
+/// Searches running at once. Others wait, so parallel agents cannot multiply CPU and memory use.
+const SLOTS: usize = 2;
+
+pub fn socket_path() -> PathBuf {
+    if let Some(p) = std::env::var_os("PAWGREP_SOCKET") {
+        return p.into();
+    }
+    // SAFETY: getuid has no preconditions.
+    let fallback = || PathBuf::from(format!("/run/user/{}", unsafe { libc::getuid() }));
+    std::env::var_os("XDG_RUNTIME_DIR").map_or_else(fallback, PathBuf::from).join("pawgrep.sock")
+}
+
+/// Run one tool call in this process.
+pub fn run(tool: &str, args: &Value, cwd: &Path) -> Result<String, String> {
+    let text = |k: &str| args.get(k).and_then(Value::as_str);
+    let need = |k: &str| text(k).filter(|s| !s.trim().is_empty()).ok_or(format!("{k} is required"));
+    let deadline = Instant::now() + TIME_LIMIT;
+    match tool {
+        "search" => {
+            let query = need("query")?;
+            let root = files::resolve_root(text("root"), cwd)?;
+            let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(search::DEFAULT_LIMIT as u64);
+            search::search(&root, query, limit.min(search::MAX_LIMIT as u64) as usize, deadline).map(|f| search::render(&f))
+        }
+        "definition" => {
+            let symbol = need("symbol")?;
+            defs::definition(&files::resolve_root(text("root"), cwd)?, symbol, deadline)
+        }
+        _ => Err(format!("unknown tool {tool}")),
+    }
+}
+
+#[derive(Default)]
+struct State {
+    running: usize,
+    open: usize,
+    last: Option<Instant>,
+}
+
+#[derive(Default)]
+struct Shared {
+    state: Mutex<State>,
+    freed: Condvar,
+}
+
+impl Shared {
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Gives the connection back even when a search panics.
+struct Open(Arc<Shared>);
+impl Drop for Open {
+    fn drop(&mut self) {
+        let mut s = self.0.lock();
+        s.open -= 1;
+        s.last = Some(Instant::now());
+    }
+}
+
+struct Slot<'a>(&'a Shared);
+impl Drop for Slot<'_> {
+    fn drop(&mut self) {
+        self.0.lock().running -= 1;
+        self.0.freed.notify_one();
+    }
+}
+
+fn answer(shared: &Shared, stream: &UnixStream) -> io::Result<()> {
+    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+    let mut line = String::new();
+    BufReader::new(stream.take(MAX_REQUEST)).read_line(&mut line)?;
+    let result = match serde_json::from_str::<Value>(&line) {
+        Ok(req) => {
+            let mut s = shared.lock();
+            while s.running >= SLOTS {
+                s = shared.freed.wait(s).unwrap_or_else(PoisonError::into_inner);
+            }
+            s.running += 1;
+            drop(s);
+            let _slot = Slot(shared);
+            let cwd = PathBuf::from(req["cwd"].as_str().unwrap_or("/"));
+            let tool = req["tool"].as_str().unwrap_or("").to_string();
+            std::panic::catch_unwind(|| run(&tool, &req["args"], &cwd)).unwrap_or_else(|_| Err("internal error, see the pawgrep journal".into()))
+        }
+        Err(e) => Err(format!("bad request: {e}")),
+    };
+    let reply = match result {
+        Ok(t) => json!({"ok": t}),
+        Err(e) => json!({"error": e}),
+    };
+    let mut w = stream;
+    w.write_all(format!("{reply}\n").as_bytes())
+}
+
+/// The listener systemd passed in, or a new one.
+fn listener() -> io::Result<(UnixListener, bool)> {
+    let var = |k| std::env::var(k).ok().and_then(|v| v.parse::<u32>().ok());
+    if var("LISTEN_PID") == Some(std::process::id()) && var("LISTEN_FDS").is_some_and(|n| n >= 1) {
+        // SAFETY: systemd passes the first socket as descriptor 3 and nothing else here uses it.
+        return Ok((unsafe { UnixListener::from_raw_fd(3) }, true));
+    }
+    let path = socket_path();
+    if UnixStream::connect(&path).is_ok() {
+        return Err(io::Error::other(format!("a daemon already listens on {}", path.display())));
+    }
+    if path.exists() {
+        std::fs::remove_file(&path)?;
+    }
+    let l = UnixListener::bind(&path)?;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+    Ok((l, false))
+}
+
+pub fn serve() -> io::Result<()> {
+    let (listener, activated) = listener()?;
+    let shared = Arc::new(Shared::default());
+    shared.lock().last = Some(Instant::now());
+    if activated {
+        let shared = shared.clone();
+        // systemd keeps the socket, so the next request starts a new daemon.
+        std::thread::spawn(move || {
+            loop {
+                std::thread::sleep(Duration::from_secs(30));
+                let s = shared.lock();
+                if s.open == 0 && s.last.is_some_and(|t| t.elapsed() > IDLE_EXIT) {
+                    std::process::exit(0);
+                }
+            }
+        });
+    }
+    loop {
+        let stream = match listener.accept() {
+            Ok((s, _)) => s,
+            Err(e) => {
+                eprintln!("accept: {e}");
+                std::thread::sleep(Duration::from_millis(100));
+                continue;
+            }
+        };
+        shared.lock().open += 1;
+        let open = Open(shared.clone());
+        std::thread::spawn(move || {
+            if let Err(e) = answer(&open.0, &stream) {
+                eprintln!("request: {e}");
+            }
+        });
+    }
+}
+
+/// Ask the daemon, or do the work here when no daemon is reachable.
+pub fn call(tool: &str, args: &Value, cwd: &Path) -> Result<String, String> {
+    let Ok(stream) = UnixStream::connect(socket_path()) else { return run(tool, args, cwd) };
+    let ask = || -> io::Result<Value> {
+        stream.set_read_timeout(Some(Duration::from_secs(90)))?;
+        let req = json!({"tool": tool, "args": args, "cwd": cwd});
+        (&stream).write_all(format!("{req}\n").as_bytes())?;
+        let mut line = String::new();
+        BufReader::new(&stream).read_line(&mut line)?;
+        Ok(serde_json::from_str(&line)?)
+    };
+    let reply = ask().map_err(|e| format!("pawgrep daemon: {e}"))?;
+    match reply["ok"].as_str() {
+        Some(t) => Ok(t.to_string()),
+        None => Err(reply["error"].as_str().unwrap_or("bad reply from the pawgrep daemon").to_string()),
+    }
+}

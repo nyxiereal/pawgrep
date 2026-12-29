@@ -1,0 +1,26 @@
+[package]
+name = "pawgrep"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Ranked code search for coding agents. No embeddings, no background indexing."
+license = "MIT"
+repository = "https://github.com/nyxiereal/pawgrep"
+keywords = ["search", "code", "mcp", "agents", "grep"]
+categories = ["command-line-utilities", "development-tools"]
+
+[dependencies]
+aho-corasick = "1.1"
+ignore = "0.4"
+libc = "0.2"
+memmap2 = "0.9"
+serde_json = "1"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+lto = true
+codegen-units = 1
+panic = "unwind"
+strip = true

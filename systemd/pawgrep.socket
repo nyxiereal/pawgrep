@@ -1,0 +1,9 @@
+[Unit]
+Description=pawgrep code search socket
+
+[Socket]
+ListenStream=%t/pawgrep.sock
+SocketMode=0600
+
+[Install]
+WantedBy=sockets.target
