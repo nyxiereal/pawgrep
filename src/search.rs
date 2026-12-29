@@ -201,23 +201,29 @@ pub fn each_path<T: Send>(
     visit: impl Fn(&mut T, &Path) + Sync,
 ) -> (Vec<T>, bool) {
     let (next, late, done) = (AtomicUsize::new(0), AtomicBool::new(false), Mutex::new(Vec::new()));
-    std::thread::scope(|s| {
-        for _ in 0..files::threads().min(paths.len().max(1)) {
-            s.spawn(|| {
-                let mut local = new();
-                while let Some(p) = paths.get(next.fetch_add(1, Ordering::Relaxed)) {
-                    if Instant::now() > deadline {
-                        late.store(true, Ordering::Relaxed);
-                        break;
-                    }
-                    visit(&mut local, p);
-                }
-                if let Ok(mut d) = done.lock() {
-                    d.push(local);
-                }
-            });
+    let work = || {
+        let mut local = new();
+        while let Some(p) = paths.get(next.fetch_add(1, Ordering::Relaxed)) {
+            if Instant::now() > deadline {
+                late.store(true, Ordering::Relaxed);
+                break;
+            }
+            visit(&mut local, p);
         }
-    });
+        if let Ok(mut d) = done.lock() {
+            d.push(local);
+        }
+    };
+    if paths.len() <= 1 {
+        work();
+    } else {
+        std::thread::scope(|s| {
+            for _ in 1..files::threads().min(paths.len()) {
+                s.spawn(work);
+            }
+            work();
+        });
+    }
     (done.into_inner().unwrap_or_default(), late.into_inner())
 }
 
@@ -667,6 +673,21 @@ pub fn path_terms(rel: &str, buf: &mut String, f: impl FnMut(&str, bool)) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn visits_each_candidate_once_and_honors_the_deadline() {
+        let paths = [PathBuf::from("a"), PathBuf::from("b")];
+        let count = |paths: &[PathBuf], deadline| {
+            let (parts, late) = each_path(paths, deadline, || 0, |n, _| *n += 1);
+            (parts.into_iter().sum::<usize>(), late)
+        };
+        let now = Instant::now();
+        let later = now + std::time::Duration::from_secs(5);
+        assert_eq!(count(&[], now), (0, false));
+        assert_eq!(count(&paths[..1], later), (1, false));
+        assert_eq!(count(&paths, later), (2, false));
+        assert_eq!(count(&paths[..1], now), (0, true));
+    }
 
     #[test]
     fn rewards_terms_together_and_in_definition_names() {
