@@ -457,6 +457,8 @@ pub fn defined_name(line: &str, fam: Family) -> Option<(usize, usize)> {
 /// True for a line that ends a signature or starts its block, such as `) {`, `}) {` or `{`.
 fn is_tail(code: &str) -> bool {
     code.starts_with([')', '{', ']']) || code.starts_with("})") || code.starts_with("}:")
+        // A constructor argument can end with a chained call, as in `}.array()) {`.
+        || code.starts_with("}.") && code.matches(')').count() > code.matches('(').count()
 }
 
 /// Lines whose blocks contain `at`, from the inside out. `lines` must be masked.
@@ -1150,6 +1152,17 @@ mod tests {
             scan(Path::new("x.kt"), "x.kt", text.as_bytes(), name, &Finder::new(name), None, &mut defs);
             assert_eq!(defs.first().map(|d| d.line), want, "{name}");
         }
+    }
+
+    #[test]
+    fn chained_constructor_arguments_keep_the_owner() {
+        let text = "class A(\n    val x: Int\n) : Base(build {\n    add(x)\n}.array()) {\n    fun run() {}\n}";
+        let lines: Vec<_> = text.lines().collect();
+        assert_eq!(ancestors(&lines, 5).next(), Some(0));
+        let mut defs = Vec::new();
+        scan(Path::new("x.kt"), "x.kt", text.as_bytes(), "run", &Finder::new("run"), Some("A"), &mut defs);
+        assert!(defs[0].owned);
+        assert!(!is_tail("}.map() {"));
     }
 
     #[test]
