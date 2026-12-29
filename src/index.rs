@@ -195,12 +195,12 @@ impl Segment {
         self.section(TOMBS).as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)).collect()
     }
 
-    /// File ids for a term, in ascending order.
-    fn postings(&self, term: u64) -> Vec<u32> {
-        self.find(term).unwrap_or_default()
+    /// File ids for a term in the requested range, in ascending order.
+    fn postings(&self, term: u64, range: (u32, u32)) -> Vec<u32> {
+        self.find(term, range).unwrap_or_default()
     }
 
-    fn find(&self, term: u64) -> Option<Vec<u32>> {
+    fn find(&self, term: u64, (start, end): (u32, u32)) -> Option<Vec<u32>> {
         let sparse = self.section(SPARSE);
         let entry = |i: usize| -> Option<(u64, u64)> {
             let b = sparse.get(i * 16..i * 16 + 16)?;
@@ -226,21 +226,33 @@ impl Segment {
                 if id >= self.len() {
                     return None;
                 }
-                let mut ids = vec![id];
+                let mut ids = Vec::new();
                 let mut bits = Bits::default();
-                loop {
+                while id < end {
+                    if id >= start {
+                        ids.push(id);
+                    }
                     if bits.len < 64 {
                         bits.fill(&mut list);
                     }
                     if bits.word == 0 && list.is_empty() && bits.len < 8 {
                         return Some(ids);
                     }
-                    id = id.checked_add(bits.pop(ID_BITS)? as u32)?;
+                    // Each gap of one takes one bit. Directory names often match entire blocks.
+                    if bits.word & 0xff == 0xff {
+                        let run = (bits.word as u64).trailing_ones();
+                        ids.extend((id + 1).max(start)..(id + run).min(end));
+                        bits.word >>= run;
+                        bits.len -= run;
+                        id += run;
+                    } else {
+                        id = id.checked_add(bits.pop(ID_BITS)? as u32)?;
+                    }
                     if id >= self.len() {
                         return None;
                     }
-                    ids.push(id);
                 }
+                return Some(ids);
             }
             if h > term {
                 return None;
@@ -1034,12 +1046,11 @@ impl Index {
         let ranges: Vec<_> = segments.iter().map(|(s, _)| s.range(&self.prefix)).collect();
         let total = self.stats().0;
         // Files a refresh replaced must not count, or the refresh alone would change the ranking.
-        let live = |ids: Vec<u32>, tombs: &[u32], (a, b): (u32, u32)| -> Vec<u32> {
-            if tombs.is_empty() && ids.first().is_none_or(|&i| i >= a) && ids.last().is_none_or(|&i| i < b) {
-                return ids;
+        let live = |mut ids: Vec<u32>, tombs: &[u32]| {
+            if !tombs.is_empty() {
+                ids.retain(|id| tombs.binary_search(id).is_err());
             }
-            let ids = &ids[ids.partition_point(|&i| i < a)..ids.partition_point(|&i| i < b)];
-            ids.iter().copied().filter(|i| tombs.binary_search(i).is_err()).collect()
+            ids
         };
         let mut above = Vec::new();
         path_terms(&String::from_utf8_lossy(&self.prefix), &mut String::new(), |t, c| above.push((t.to_string(), c)));
@@ -1066,9 +1077,9 @@ impl Index {
                         }
                     };
                     let postings = |kind| {
-                        let mut ids = s.postings(key(kind, &term.text, term.compound));
+                        let mut ids = s.postings(key(kind, &term.text, term.compound), r);
                         if let Some(t) = fallback {
-                            ids.extend(s.postings(key(kind, t, false)));
+                            ids.extend(s.postings(key(kind, t, false), r));
                             ids.sort_unstable();
                             ids.dedup();
                         }
@@ -1096,10 +1107,10 @@ impl Index {
                         postings(PATH)
                     };
                     [
-                        live(content, tombs, r),
-                        live(path, tombs, r),
-                        live(postings(NAME), tombs, r),
-                        live(postings(DEFINED), tombs, r),
+                        live(content, tombs),
+                        live(path, tombs),
+                        live(postings(NAME), tombs),
+                        live(postings(DEFINED), tombs),
                     ]
                 })
                 .collect();
@@ -1179,11 +1190,12 @@ impl Index {
         let mut total = 0;
         for (seg, tombs) in self.segments() {
             let (a, b) = seg.range(&self.prefix);
-            let with_owner = owner_word.as_ref().map(|(w, c)| seg.postings(key(CONTENT, w, *c))).unwrap_or_default();
-            let defined = seg.postings(key(DEFINED, &word, compound));
+            let with_owner =
+                owner_word.as_ref().map(|(w, c)| seg.postings(key(CONTENT, w, *c), (a, b))).unwrap_or_default();
+            let defined = seg.postings(key(DEFINED, &word, compound), (a, b));
             let (mut input, mut path, mut next) = (&[][..], Vec::new(), 0);
-            for id in seg.postings(key(CONTENT, &word, compound)) {
-                if id < a || id >= b || tombs.binary_search(&id).is_ok() {
+            for id in seg.postings(key(CONTENT, &word, compound), (a, b)) {
+                if tombs.binary_search(&id).is_ok() {
                     continue;
                 }
                 total += 1;
@@ -1272,6 +1284,17 @@ mod tests {
         paths.sort();
         assert_eq!(paths, [ix.root.join("aa.rs"), ix.root.join("z.rs")]);
         assert_eq!(ix.candidates(&terms, 0), (vec![], df, total));
+    }
+
+    #[test]
+    fn postings_clip_consecutive_ids_at_both_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths: Vec<_> = (0..160).map(|id| format!("{id:03}.rs")).collect();
+        let files: Vec<_> = paths.iter().map(|p| (p.as_str(), b"quartz".as_slice())).collect();
+        let ix = index(dir.path(), "", &files);
+        for (start, end) in [(0, 160), (3, 10), (15, 101), (64, 128), (74, 74), (155, 160)] {
+            assert_eq!(ix.base.postings(key(CONTENT, "quartz", false), (start, end)), (start..end).collect::<Vec<_>>());
+        }
     }
 
     #[test]
